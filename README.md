@@ -1,6 +1,6 @@
 # HX3.6 and HX3.7 Firmware
 
-![HX3.7 Pic](https://github.com/keyboardpartner/HX3-Scan-Drivers/blob/main/docs/mainboard37_kl.JPG)
+<img src="/pics/wifi_esp_01.jpg" width="800">
 
 ### Firmware for KeyboardPartner HX3.6 and HX3.7 boards
 
