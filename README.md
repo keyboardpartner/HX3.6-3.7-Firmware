@@ -12,6 +12,6 @@ See the [**ChangeLog**](CHANGELOG.md) for version info.
 
 ### Future repository for HX3.6 Firmware C++ conversion
 
-We plan to port it to PlatformIO IDE with Arduino C++ framework for portability. However, this will be a HUGE task.
+We plan to port it to PlatformIO IDE with PioArduino C++ framework for portability. However, this will be a HUGE task.
 
 C. Meyer 10/2010 - 02/2026

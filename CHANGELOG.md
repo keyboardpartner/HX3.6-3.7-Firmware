@@ -7,7 +7,6 @@
 
 | File/Part       | Version in Update #7.063 |
 |-----------------|--------------------------|
-|=================|======================    |
 | Manager:        | **#7.23**                |
 | FPGA:           | **#24022026**            |
 | Firmware:       | **#7.066**               |
@@ -15,7 +14,7 @@
 | Defaults:       | -                        |
 | Presets:        | -                        |
 | MIDI CCs:       | (ccset8.dat)           |
-| Scan Driver     | **#6x.52**                |
+| Scan Driver     | **#6x.52**               |
 | Taperings       | -                        |
 | Wavesets:       | -                        |
 | Organ Models:   | (organs.dat)       |
@@ -23,7 +22,7 @@
 | Bootloader:     | (required: #1.21)      |
 
 ### **07.12.2026** Firmware #7.066, FPGA #021122026 BETA
- * New Bootloader #1.21 with support for HX3 WiFi MenuPanel (to be installed by keyboardPartner!)
+ * New Bootloader #1.21 with support for HX3 WiFi MenuPanel (to be installed by KeyboardPartner!)
  * Firmware: Support for HX3 WiFi MenuPanel
  * FPGA: Added FIFO and control logic for ESP32 SPI connection
 
