@@ -11,6 +11,10 @@
 
 // Dataflash: Daten in FPGA-Config-Flash speichern und daraus holen
 
+// Daten im SAM-QSPI haben IMMER die vertauschte Byte-Reihenfolge der SAM5504, 
+// auch wenn sie als Binary oder DFU-Image mit DFU-Prefix-Headern von
+// einem WIFI-Upload stammen.
+
 unit dataflash;
 
 uses twi_systimer, const_def, spi_rw, edit_vals, avrco_compat, 
@@ -45,54 +49,63 @@ procedure DF_ReadBlock(block_nr, block_len: Word);
 
 function DF_EraseBlock(block_nr: Word): boolean;
 function DF_WriteBlock(block_nr, block_len: word; do_verify: Boolean): boolean;
-procedure DF_CopyFromQSPI(dest_block, block_count: Word);
 
-procedure DF_LoadScanDriver;
-
-function DF_CheckDFUDLflags: Boolean;    // Liefert TRUE wenn gültige DFUDL-Flags vorhanden sind
-function DF_CheckDFUDLfailsafe: Boolean; // Liefert TRUE wenn Failsafe komplett geladen wurde 
-function DF_CheckDFUprefix: Boolean;     // Liefert TRUE wenn gültiges DFU-File
-function DF_CopyDFUimageFromSAM(bl_active: Boolean): t_err;  // Liest und interpretiert DFU-Image aus SAM-Flash, führt Update durch, liefert Fehlercode
+procedure DF_CopyUpdateFromQSPI(bl_active: Boolean);
+// Liest und interpretiert DFU-Image aus SAM-Flash, führt Update durch, liefert Fehlercode
 
 {$IFDEF BOOTLOADER}
-function DF_CopyFirmwareFromFailsafe: t_err; // Liest Firmware aus Failsafe, liefert Fehlercode
-function DF_CopyFPGAfromFailsafe: t_err; // Liest FPGA aus Failsafe, liefert Fehlercode
+function DF_CheckDFUDLflags: Boolean;
+function DF_CheckDFUprefix: Boolean;
+function DF_CheckDFUDLfailsafe: Boolean;
+procedure DF_CopyFirmwareFromFailsafe; // Liest Firmware aus Failsafe, liefert Fehlercode
+procedure DF_CopyFPGAfromFailsafe; // Liest FPGA aus Failsafe, liefert Fehlercode
 procedure DF_BlocksToIntFlash(start_block: Word; block_count: Word);
+procedure DF_QSPI_EraseDFUDLsector();
+
 {$ELSE}
+procedure DF_CopyWifiFromQSPI();
 function DF_getChecksum(df_first_block, df_last_block: Word): Word;
+procedure DF_LoadScanDriver;
 procedure DF_LoadTapering(taper: Word);
 procedure DF_LoadWaveset(waveset: Word);
 procedure DF_LoadFIRcoeff;
 procedure DF_LoadCCarray(cc_set: Word);
 {$ENDIF}
 
-procedure DF_StartDFU; // SAM-MCU Reset, Start mit Bootloader
-procedure DF_StopDFU(start_dsp: Boolean); // SAM-MCU Reset aufheben wenn start_dsp = TRUE
-
 {$IFDEF DEBUG_DF}
 procedure DF_BlockContent_msg(block_len: Word);
 {$ENDIF}
 
 procedure DF_Stop_DSP;  // SAM in Reset halten, QSPI Reset, aber nicht freigeben
-procedure DF_Start_DSP; // SAM-Reset aufheben, QSPI unterbrochen, DSP bootet
+procedure DF_Start_DSP(to_dfu_mode: Boolean); // SAM-Reset aufheben, QSPI unterbrochen, DSP bootet normal oder DFU
 procedure DF_ena_QSPI;  // SAM in Reset halten, QSPI-Verbindung zum S25F512 freischalten
 
 type
 
+  t_dfu_buf_filerec = record   // Länge 32 Bytes
+    FileStartIdx: Word;   // Zugehöriger Index auf DFUDL-BlockEntries
+    FileEntryCount: Word;   // Anzahl der DFUDL-Entries
+    FileNameCstr: String[27]; // Dateiname als C-String, max. 26 Zeichen + 1 Nullterminator = 27 Bytes
+  end;
+
   t_DFUDL_rec = record
-    Words: array[0..2023] of Word; // Zieladressen (Blocknummer) der enhaltenen Blocks
-    Exitflag: DWord;
-    ParamCount: DWord;
-    Timestamp: DWord;
-    PartsBits: DWord;
-    ScanFailsafeBcount: DWord;
-    FPGAFailsafeBcount: DWord;
-    FWFailsafeBcount: DWord;
-    FPGAversion: DWord;
-    FWversion: DWord;
-    Datachecksum: DWord;
-    BlockCount: DWord;
-    Validflag: DWord;
+    // Zieladressen (Blocknummern) der enthaltenen Blocks mit Destination im oberen Nibble
+    BlockEntries: Array[0..1023] of Word; // bis zu 1024 Ziel-Blocknummern incl. DestinationCode im oberen Nibble
+    FileEntries: Array [0..47] of t_dfu_buf_filerec;  // 1536 Bytes @ Byte 2486
+    DummyBytes: Array[0..463] of Byte;  // @ Byte 3584, Filler
+    // 12 x 4 Bytes = 48 Bytes @ Byte 4048, oberes Ende des Blocks:
+    Exitflag: DWord;            // DW #1012 Exit Bootloader wenn <> 0
+    Param_count: DWord;         // DW #1013 Ist eine Parameter-Update-Liste > 0
+    Timestamp: DWord;           // DW #1014 Unix-Timestanp (Sekunden seit 1.1.1970)
+    PartBits: DWord;            // DW #1015 Bit-Einträge, welche Parts upgedated wurden
+    ScanFailsafeBcount: DWord;  // DW #1016 ist 0 wenn kein scanbkup.dat enthalten
+    FPGAFailsafeBcount: DWord;  // DW #1017 ist 0 wenn kein FPGA-Failsafe enthalten
+    FwFailsafeBcount: DWord;    // DW #1018 ist 0 wenn kein FW-Failsafe enthalten
+    FPGAversion: DWord;         // DW #1019 optional: Version geladenes FPGA $0006 0xxx
+    FWversion: DWord;           // DW #1020 optional: Version geladene Firmware $0006 0xxx
+    Datachecksum: DWord;        // DW #1021 DW-Summe aller Datenblocks
+    BlockCount: DWord;          // DW #1022 Total Block Count in DFUDL_DW
+    Validflag: DWord;           // DW #1023 Offset in DFUDL_DW-Array, $55AA
   end;
 
   // DFU_element_prefix wird von SAM2DFU.exe
@@ -100,13 +113,12 @@ type
   t_DFU_element_prefix = record   // DREAM DFU element prefix, 12 Bytes
     DestAddr: DWord;    // beginnt mit $81E00000, zählt in Words!
     WordCount: Word;    // Anzahl Words bis zum nächsten Prefix, $400
-    Offset: Word;       // $000A, keine Ahnung warum
+    Signature: Word;    // Firmware Signature, 0x4452 bei DSP-FW, 0x000A bei Manager-DFU
     Fill: DWord;        // immer 0
   end;
 
 var
   DF_FirmwareChecksum: DWord;
-  DF_Errors: Word;
 
   DF_DestBlock: Word;  // für WIFI-Update über Parser
   DF_DestBlockCount: Word;
@@ -117,19 +129,15 @@ var
 
   DFUprefix: t_DFU_element_prefix; // aktueller DFU-Block-Prefix, wird von SAM2DFU.exe vor jedem Block eingefügt
   DFUprefixBytes: Array[0..SizeOf(DFUprefix) - 1] of Byte at DFUprefix;
-  DownloadIsRawDFU: Boolean;  // wenn DFUDL-Validflag nicht stimmt, aber Prefix-Info da ist, könnte es sich um rohes DFU handeln, dann wird IsRawDFUinBlockBuffer = true gesetzt, damit trotzdem weitergearbeitet werden kann; rohes DFU hat nur den Prefix, aber keine DFUDL-Info, die Zieladresse und Blockanzahl enthält
 
-  ExitBootloaderMenuWhenDone: Boolean;
-  UpdateBitFlags: DWord;
-  UpdateTimeStamp: DWord;
+  // DownloadHasPrefix: Boolean;  // Ist Rohdaten-Upload oder eine rohe DFU mit DFU-Prefix-Headern 
+  DownloadHasDFUDL: Boolean;
 
+  // ExitBootloaderMenuWhenDone: Boolean;
+  UpdatedPartsCount: Word; // Anzahl der Dateien, die im DFU-Update enthalten sind, für Bootloader-Exit-Entscheidung
   DFUDL: t_DFUDL_rec; // DFU Destination List
 
 implementation
-
-const
-  s_dfu_1 = '/ Copy QSPI to <dest> <blk>:';
-  s_dfu_err = '/ DFU flags failed';
 
 var
   send_str: String[16];
@@ -144,76 +152,76 @@ var
   
 // #############################################################################
 
-
-procedure DF_StartDFU;
-// SAM-MCU Reset in Bootloader
+procedure DF_QSPI_reset;
 begin
-  SAM_NRST:= false;   // SAM-MCU Reset, noch ohne QSPI
-  SPI_fpga_send_byte(246, 1); // Set DSP ROW01 bits = 1
-  mDelay(1);
+  QFL_NRST:= false;  // FL512 QSPI SAM Flash Reset
+  mdelay(10);
   QFL_NRST:= true;
-  SAM_NRST:= true;    // SAM-MCU Reset aufheben
-  mDelay(100);
 end;
 
-procedure DF_StopDFU(start_dsp: Boolean);
-begin
-  SAM_NRST:= false;   // SAM-MCU Reset
-  SPI_fpga_send_byte(246, 0); // Set DSP ROW bits = 0
-  mDelay(10);
-  // SAM-MCU Reset aufheben wenn start_dsp = TRUE
-  SAM_NRST:= start_dsp;
-  if start_dsp then
-    mDelay(200); // Zeit für DSP-Firmware-Boot
-end;
 
 procedure DF_Stop_DSP;
 // SAM in Reset halten, QSPI Reset, aber nicht freigeben
 // Achtung: FPGA bekommt keinen Sync-Takt vom
 // DSP mehr, gelbe LED kann erlöschen
-const s_msg = '/ DSP stopped';
+{$IFNDEF BOOTLOADER}
+const s_msg = 'DSP stop';
+{$ENDIF}
 begin
   BusAvailable:= false;
+  SPI_fpga_send_byte(246, 0); // Set DSP ROW bits = 0
   SAM_NRST:= false;  // DSP anhalten
-  QFL_NRST:= false;  // FL512 QSPI SAM Flash Reset
-  Delay_ms(1);
-  QFL_NRST:= true;   // Reset-Impuls für FL512  QSPI SAM Flash
-  Serial1_sendstringCRLF(s_msg);
+  DF_QSPI_reset;   // Reset-Impuls für FL512  QSPI SAM Flash
+{$IFNDEF BOOTLOADER}
+  Serial1_sendCommentCRLF(s_msg);
+{$ENDIF}
 end;
 
 procedure DF_ena_QSPI;
 // SAM in Reset halten, QSPI-Verbindung zum S25F512 freischalten
 // Achtung: FPGA bekommt keinen Sync-Takt vom
 // DSP mehr, gelbe LED kann erlöschen
-const s_msg = '/ QSPI enabled';
 begin
   DF_Stop_DSP;
   F_QSPI_ENA:= true;   // Select QSPI SAM Flash to MCU
-  Serial1_sendstringCRLF(s_msg);
 end;
 
-procedure DF_Start_DSP;
-// SAM-Reset aufheben, QSPI unterbrochen, DSP bootet
-const s_msg = '/ DSP started';
+procedure DF_Start_DSP(to_dfu_mode: Boolean);
+// SAM-Reset aufheben, QSPI unterbrochen, 
+// DSP bootet bei Bootloader im DFU-Modus, sonst mit Firmware
+{$IFNDEF BOOTLOADER}
+const s_msg = 'DSP start';
+{$ENDIF}
 begin
   BusAvailable:= true;
   F_QSPI_ENA:= false;   // Select QSPI SAM Flash = FALSE, normaler Betrieb
-  QFL_NRST:= false;  // FL512 QSPI SAM Flash Reset
-  Delay_ms(1);
-  QFL_NRST:= true;   // Reset-Impuls für FL512  QSPI SAM Flash
+  DF_QSPI_reset;   // Reset-Impuls für FL512  QSPI SAM Flash
   // DF_protect;
-  mDelay(1);
-{$IFDEF BOOTLOADER}
-  SPI_fpga_send_byte(246, 1); // Set DSP ROW01 bits = 1, Bootloader aktiv
-{$ELSE}
-  SPI_fpga_send_byte(246, 0); // Set DSP ROW01 bits = 0, Bootloader inaktiv
-{$ENDIF}
+  mdelay(1);
+  if to_dfu_mode  then
+    SPI_fpga_send_byte(246, 1) // Set DSP ROW01 bits = 1, Bootloader aktiv, DFU-Mode
+  else
+    SPI_fpga_send_byte(246, 0); // Set DSP ROW01 bits = 0, Bootloader inaktiv
   SAM_NRST:= true;     // DSP Reset aufheben
-  mDelay(200);  // DSP bootet
-  Serial1_sendstringCRLF(s_msg);
+  mdelay(100);  // DSP bootet
+{$IFNDEF BOOTLOADER}
+  Serial1_sendCommentCRLF(s_msg);
+{$ENDIF}
 end;
 
-procedure DF_qspi_addr();
+// #############################################################################
+//
+//     #######   ######  ########  #### 
+//    ##     ## ##    ## ##     ##  ##  
+//    ##     ## ##       ##     ##  ##  
+//    ##     ##  ######  ########   ##  
+//    ##  ## ##       ## ##         ##  
+//    ##    ##  ##    ## ##         ##  
+//     ##### ##  ######  ##        #### 
+//
+// #############################################################################
+
+procedure send_qspi_addr();
 begin
   SPI2_Read(CurrentQSPIaddrBytes[3]);   // Adr Bits 31..24
   SPI2_Read(CurrentQSPIaddrBytes[2]);   // Adr Bits 23..16
@@ -221,95 +229,8 @@ begin
   SPI2_Read(CurrentQSPIaddrBytes[0]);   // Adr Bits 7..0
 end;
 
-procedure DF_SAM_ReadNextPrefix();
-// Lese BlockArray aus SAM-DataFlash, max. 4096 bytes
-// Tauscht Word-Bytes wg. SAM5504-Byte-Reihenfolge
-var
-  byte_idx, word_count: Word;
-begin
-  byte_idx:= 0;
-  F_DS:= false; // hier _CS für FL512 SAM-Flash
-  SPI2_Read($0C); // Fast Read Page, 4 Byte Address
-  DF_qspi_addr;
-  SPI2_Read(0); // Dummy für $0C read mode
-  for word_count:= 0 to (SizeOf(DFUprefix) div 2) - 1 do begin
-    DFUprefixBytes[byte_idx + 1]:= Byte(SPI2_Read(0));
-    DFUprefixBytes[byte_idx]:= Byte(SPI2_Read(0));
-    byte_idx:= byte_idx + 2;
-    CurrentQSPIaddr:= CurrentQSPIaddr + 2;
-  end;
-  F_DS:= true;
-end;
-
-procedure DF_SAM_ReadNextChunk(var byte_idx: Word; word_count: Word);
-// Lese BlockArray aus SAM-DataFlash, max. 4096 bytes
-// Tauscht Word-Bytes wg. SAM5504-Byte-Reihenfolge
-var
-  word_idx: Word;
-begin
-  F_DS:= false; // hier _CS für FL512 SAM-Flash
-  SPI2_Read($0C); // Fast Read Page, 4 Byte Address
-  DF_qspi_addr;
-  SPI2_Read(0); // Dummy für $0C read mode
-  for word_idx:= 0 to word_count - 1 do begin
-    BlockBuffer8[byte_idx + 1]:= Byte(SPI2_Read(0));
-    BlockBuffer8[byte_idx]:= Byte(SPI2_Read(0));
-    byte_idx:= byte_idx + 2;
-    CurrentQSPIaddr:= CurrentQSPIaddr + 2;
-  end;
-  F_DS:= true;
-end;
-
-procedure DF_SAM_ReadNextBlock();
-// Lese BlockArray aus SAM-DataFlash, max. 4096 bytes
-// Tauscht Word-Bytes wg. SAM5504-Byte-Reihenfolge
-const s_msg = '/ QSPI read block #';
-var
-  words_remaining: Integer;
-  byte_idx, words_to_read: Word;
-begin
-  byte_idx:= 0;
-  if DownloadIsRawDFU then begin
-    words_remaining:= 2048; // 2048 Words pro Block
-    repeat
-      words_to_read:= DFUprefix.WordCount;
-      if words_to_read > words_remaining then
-        words_to_read:= words_remaining;
-      DF_SAM_ReadNextPrefix();
-      DF_SAM_ReadNextChunk(byte_idx, words_to_read);
-      words_remaining:= words_remaining - Integer(words_to_read);
-    until words_remaining <= 0;
-  end else begin
-    DF_SAM_ReadNextChunk(byte_idx, 2048);
-  end;
-{$IFDEF DEBUG_SAM}
-  Serial1_sendstringCRLF(s_msg + IntToStrTrim(CurrentQSPIblock));
-  DF_BlockContent_msg(4096);
-{$ENDIF}
-  inc(CurrentQSPIblock);
-end;
-
-procedure DF_SAM_ReadFirstBlock(block_nr: Word);
-// Lese BlockArray aus SAM-DataFlash, max. 4096 bytes
-// Tauscht Word-Bytes wg. SAM5504-Byte-Reihenfolge
-const 
-  block_len: Word = 4096;
-begin
-  CurrentQSPIblock:= block_nr;
-  CurrentQSPIaddr := DWord(block_nr) * block_len;
-  DF_SAM_ReadNextPrefix();
-  DownloadIsRawDFU:= (DFUprefix.DestAddr = $81E80000);
-  CurrentQSPIaddr := DWord(block_nr) * block_len;
-  if not DownloadIsRawDFU then begin
-    memset(@DFUprefix, 0, SizeOf(DFUprefix));
-    DFUprefix.WordCount:= 2048;
-  end;
-  DF_SAM_ReadNextBlock();
-end;
-
-
 function DF_CheckDFUprefix: Boolean;
-// Liefert TRUE wenn gültiges DFU-File
+// Liefert TRUE wenn gültiges DFU-File bei SD-Card
 begin
   // Überprüfen, ob Prefix-Info gültig ist, falls versehentlich
   // DSP-DFU oder Soundbank geladen wurde
@@ -326,10 +247,118 @@ begin
            (DFUDL.BlockCount > 0);
 end;
 
+procedure DF_QSPI_ReadNextBlock();
+// Lese BlockArray aus SAM-DataFlash, max. 4096 bytes
+// Tauscht Word-Bytes wg. SAM5504-Byte-Reihenfolge
+// Muss durch DF_ena_QSPI bereits freigeschaltet sein!
+var
+  word_idx, byte_idx: Word;
+begin
+  F_DS:= false; // hier _CS für FL512 SAM-Flash
+  SPI2_Read($0C); // Fast Read Page, 4 Byte Address
+  send_qspi_addr;
+  SPI2_Read(0); // Dummy für $0C read mode
+  byte_idx:= 0;
+  for word_idx:= 0 to 2047 do begin
+    BlockBuffer8[byte_idx + 1]:= Byte(SPI2_Read(0));
+    BlockBuffer8[byte_idx]:= Byte(SPI2_Read(0));
+    byte_idx:= byte_idx + 2;
+  end;
+  F_DS:= true;
+  CurrentQSPIaddr:= CurrentQSPIaddr + 4096;
+{$IFDEF DEBUG_SAM}
+  Serial1_sendCommentCRLF(IntToStrTrim(CurrentQSPIblock));
+  DF_BlockContent_msg(4096);
+{$ENDIF}
+  inc(CurrentQSPIblock);
+end;
+
+procedure DF_QSPI_ReadFirstBlock();
+// Lese Prefix, DFUDL und BlockArray aus SAM-DataFlash, max. 4096 bytes
+// Muss durch DF_ena_QSPI bereits freigeschaltet sein!
+begin
+  CurrentQSPIblock:= c_DFU_base_SAM;
+  CurrentQSPIaddr := DWord(CurrentQSPIblock) * 4096;
+  DF_QSPI_ReadNextBlock();  // liest ggf. zuerst Prefix!
+  memcpy(@DFUDL, @BlockBuffer8, 4096);
+  DownloadHasDFUDL:= DF_CheckDFUDLflags;
+end;
+
+// #############################################################################
+
+function DF_QSPI_busy: Byte;
+// Warte, bis SAM-DF nicht mehr beschäftigt ist
+// Muss durch DF_ena_QSPI bereits freigeschaltet sein!
+var
+  status_byte: Byte;
+begin
+  F_DS:= false;
+  SPI2_Write($05);  // Read-Status-Befehl
+  repeat
+    delay_us(10);
+    status_byte:= SPI2_Read(0);
+  until (status_byte and $01) = 0;
+  F_DS:= true;
+  result:= status_byte;
+end;
+
+procedure DF_QSPI_wen;
+// Muss durch DF_ena_QSPI bereits freigeschaltet sein!
+begin
+  F_DS:= false; // _CS für FPGA-Flash
+  SPI2_Write($06);  // Write Enable
+  F_DS:= true;
+end;
+
+//procedure DF_QSPI_unprotect;
+//begin
+//  DF_QSPI_wen;
+//  F_DS:= false;    // _CS für SAM-Flash
+//  SPI2_Read($01);  // Write Status
+//  SPI2_Read($00);  // Write $3F, Global Unprotect
+//  F_DS:= true;
+//  DF_QSPI_busy;
+//end;
+//
+//procedure DF_QSPI_protect;
+//begin
+//  DF_QSPI_wen;
+//  F_DS:= false;    // _CS für SAM-Flash
+//  SPI2_Read($01);  // Write Status
+//  SPI2_Read($1F);  // Write $3F, Global protect
+//  F_DS:= true;
+//  DF_QSPI_busy;
+//end;
+
+procedure DF_QSPI_EraseDFUDLsector();
+// Erase Prefix sector for DFUDL in SAM-QSPI-DataFlash
+// Prevents reload of old data in case a DSP DFU was uploaded
+// Muss durch DF_ena_QSPI bereits freigeschaltet sein!
+const
+  s_dfudl_erase = 'DFUDL erase ';
+begin
+  Serial1_sendComment(s_dfudl_erase);
+  // DF_QSPI_unprotect; // NICHT BENUTZEN, QSPI kann f�r DSP unbrauchbar werden
+  CurrentQSPIblock:= c_DFU_base_SAM;
+  CurrentQSPIaddr := DWord(CurrentQSPIblock) * 4096;
+  DF_QSPI_wen;
+  F_DS:= false;    // _CS for FL512 SAM-Flash
+  SPI2_Write($DC); // Erase sector with 4 address bytes
+  send_qspi_addr;
+  F_DS:= true;
+  DF_QSPI_busy;
+  DF_QSPI_ReadFirstBlock();
+  // DF_QSPI_protect; // NICHT BENUTZEN, QSPI kann f�r DSP unbrauchbar werden
+  if DownloadHasDFUDL then
+    Serial1_sendStringCRLF(s_failed)
+  else
+    Serial1_sendStringCRLF(s_sd_ok);
+end;
+
 function DF_CheckDFUDLfailsafe: Boolean;
 // Liefert TRUE wenn Failsafe komplett geladen wurde
 begin
-  result:= (DFUDL.Words[0] = c_dfudl_failsafe_DF or $9000)    // $9278
+  result:= (DFUDL.BlockEntries[0] = c_dfudl_failsafe_DF or $9000)    // $9278
        and (DFUDL.FWFailsafeBcount > 0)
        and (DFUDL.FPGAFailsafeBcount > 0)
        and (DFUDL.ScanFailsafeBcount > 0);
@@ -346,127 +375,133 @@ begin
   result:= buf_sum < $FF000;
 end;
 
-// #############################################################################
 
 
-// -----------------------------------------------------------------------------
+// ################################################################################
+//
+//     ######   #######  ########  ##    ##    ########  ######## ##     ##
+//    ##    ## ##     ## ##     ##  ##  ##     ##     ## ##       ##     ##
+//    ##       ##     ## ##     ##   ####      ##     ## ##       ##     ##
+//    ##       ##     ## ########     ##       ##     ## ######   ##     ##
+//    ##       ##     ## ##           ##       ##     ## ##       ##     ##
+//    ##    ## ##     ## ##           ##       ##     ## ##       ##     ##
+//     ######   #######  ##           ##       ########  ##        #######
+//
+// ################################################################################
 
-//function DF_SAM_busy: Byte;
-//// Warte, bis SAM-DF nicht mehr beschäftigt ist
-//var
-//  status_byte: Byte;
-//begin
-//  F_DS:= false;
-//  SPI2_Read($05);  // Read-Status-Befehl
-//  repeat
-//    status_byte:= SPI2_Read(0);
-//  until (status_byte and $01) = 0;
-//  F_DS:= true;
-//  result:= status_byte;
-//end;
 
-// -----------------------------------------------------------------------------
+procedure DF_CopyUpdateFromQSPI(bl_active: Boolean);
+// Liest und interpretiert DFU-Image aus QSPI-Flash, führt Update durch, liefert Fehlercode
 
-function DF_CopyDFUimageFromSAM(bl_active: Boolean): t_err;
-// Liest und interpretiert DFU-Image aus SAM-Flash, führt Update durch, liefert Fehlercode
+// DFU-Image von SAM-USB hat vertauschte Byte-Reihenfolge, aber keine DFU-Prefix-Header
+
 // Kann auch Firmware flashen, wenn Bootloader aktiv ist (bl_active = TRUE)
 // Darf nur ausgeführt werden, wenn FPGA OK ist, sonst
 // kein Zugriff auf SAM-QSPI möglich!
 // Führt Update nur aus, wenn sich Checksum vom letzten c_update_info_DF-Block
 // unterscheidet, verhindert erneute Updates nach DSP-Firmware/Soundbank-Upload
 var
-  dfudl_idx, checksum_idx: Word; dest_block: Word; destination: Word;
+  dfudl_idx, byte_idx, checksum_idx: Word; 
+  dest_block: Word; 
+  destination: Word;
   fpga_reinit, to_failsafe: Boolean;
-  old_checksum, new_checksum: DWord;
+  new_checksum: DWord;
+const 
+  s_msgparts = 'Updating:';
+  s_msgcopy = 'Copy DFU to:';
+  s_cs = 'ERR CS: $';
+  s_expct = ', expected: $';
 begin
   SysLEDflash(100);
   fpga_reinit:= false;
-  result:= ce_noErr;
-  DF_Errors:= 0;
+  UpdatedPartsCount:= 0;
+  ErrorFlags:= 0;
   DF_unprotect;
-  DF_ReadBlock(c_update_info_DF, 4096); // alten DFUDL Block mit Timestamp lesen
-  memcpy(@DFUDL, @BlockBuffer8, 4096);
-  old_checksum:= DFUDL.Datachecksum;
-
   DF_ena_QSPI;  // SAM in Reset halten, QSPI-Verbindung freischalten
-
-  DF_SAM_ReadFirstBlock(c_DFU_base_SAM); // DFUDL Block mit Liste lesen
-  memcpy(@DFUDL, @BlockBuffer8, 4096);
-  if DF_CheckDFUDLflags then begin
-    // hat sich Checksum gegenüber letztem Upload geändert? Wenn nicht, abbrechen
-    if DFUDL.Datachecksum = old_checksum then begin
-      result:= ce_noChange;
-      // gleiche Checksumme, möglicherweise DSP-FW-Upload oder Soundbank;
-      // im Bootloader bleiben, es könnte noch etwas kommen
-      ExitBootloaderMenuWhenDone:= false;
-    end else begin
-      Serial1_sendstring(s_dfu_1);
-      UpdateBitFlags:= UpdateBitFlags or DFUDL.PartsBits;
-      UpdateTimeStamp:= DFUDL.Timestamp;
-      ExitBootloaderMenuWhenDone:= DFUDL.Exitflag <> 0;
-      if DF_CheckDFUDLfailsafe then begin// auch als Update-Block speichern
-        if DF_EraseBlock(c_dfudl_failsafe_DF) then  // Failsafe-Block in DF speichern
-          DF_WriteBlock(c_dfudl_failsafe_DF, 4096, true);
-      end;
-      if DF_EraseBlock(c_update_info_DF) then  // Update-Info-Block in DF speichern
-        DF_WriteBlock(c_update_info_DF, 4096, true);
-      new_checksum:= 0;
-      if DF_errors = 0 then 
-        for dfudl_idx:= 1 to Word(DFUDL.BlockCount) - 1 do begin
-          SysLEDflash(100);
-          dest_block:= DFUDL.Words[dfudl_idx];
-          to_failsafe:= (dest_block and $8000) <> 0;
-          destination:= (dest_block shr 12) and 7;
-          dest_block:= dest_block and $FFF;
-          // obere 4 Bits = Destination Flags,
-          // Bit 0 = DF, 1 = ReInit-Kennung, 2 = STM32 IntFlash Firmware, 4 = Failsafe
-          if destination = 0 then
-            continue;
-          if (destination and $0002) <> 0 then
-            fpga_reinit:= true;
-
-          DF_SAM_ReadNextBlock();  // Daten ohne Prefix jetzt in BlockBuffer
-
-          if (destination = 4) and bl_active then    // Internes Flash des STM32
-            IFL_StoreIntFlash_Proc(dest_block, 4096)     // Sortiert NVIC-Block um
-          else if (destination and $1) <> 0 then begin
-            // FPGA DataFlash
-            if DF_EraseBlock(dest_block) then
-              DF_WriteBlock(dest_block, 4096, true);
-          end;
-          for checksum_idx:= 0 to 1023 do
-            new_checksum:= new_checksum + BlockBuffer32[checksum_idx];
-          if (DF_errors > 0) then begin
-            result:= ce_DFwriteErr;
-            break;
-          end;
-        end;
-      Serial1_CRLF;
-      LongWordToStr(new_checksum, send_str);
-      Serial1_sendstringCRLF('/ CS: ' + send_str);
-      if new_checksum <> DFUDL.Datachecksum then
-        result:= ce_checksumErr;
+  DF_QSPI_ReadFirstBlock(); // DFUDL Block mit Liste aus SAM-QSPI lesen
+  if DownloadHasDFUDL then begin
+    Serial1_sendCommentCRLF(s_msgparts);
+    while DFUDL.FileEntries[UpdatedPartsCount].FileEntryCount <> 0 do begin
+      Serial1_sendCommentCRLF(DFUDL.FileEntries[UpdatedPartsCount].FileNameCstr);
+      inc(UpdatedPartsCount);
     end;
-  end else begin
-    Serial1_sendstringCRLF(s_dfu_err);
-    DF_Start_DSP;
-  end;
+    Serial1_sendComment(s_msgcopy);
+    // ExitBootloaderMenuWhenDone:= DFUDL.Exitflag <> 0;
+    if DF_CheckDFUDLfailsafe then begin  // auch als Update-Block speichern
+      if DF_EraseBlock(c_dfudl_failsafe_DF) then  // Failsafe-Block in DF speichern
+        DF_WriteBlock(c_dfudl_failsafe_DF, 4096, true);
+    end;
+    if DF_EraseBlock(c_update_info_DF) then  // DFUDL als Update-Info-Block in DF speichern
+      DF_WriteBlock(c_update_info_DF, 4096, true);
+    new_checksum:= 0;
+    if ErrorFlags = 0 then
+      for dfudl_idx:= 1 to Word(DFUDL.BlockCount) - 1 do begin
+        SysLEDflash(100);
+        DF_QSPI_ReadNextBlock(); // ggf. Prefixe überspringen
+        
+        dest_block:= DFUDL.BlockEntries[dfudl_idx];
+        to_failsafe:= (dest_block and $8000) <> 0;
+        destination:= (dest_block shr 12) and 7;
+        dest_block:= dest_block and $FFF;
+        // obere 4 Bits = Destination Flags,
+        // Bit 0 = DF, 1 = ReInit-Kennung, 2 = STM32 IntFlash Firmware, 3 = Failsafe
+        if (destination and $0002) <> 0 then
+          fpga_reinit:= true;
+        // Daten ohne Prefix jetzt in BlockBuffer, sind fortlaufend gespeichert
+        // DFUDL-Block wurde bereits gespeichert
+        if (destination = 4) then begin   // Internes Flash des STM32
+          if bl_active then
+            IFL_StoreIntFlash_Proc(dest_block, 4096)     // Sortiert NVIC-Block um
+        end else if (destination and $01) <> 0 then begin
+          // in FPGA DataFlash
+          if DF_EraseBlock(dest_block) then
+            DF_WriteBlock(dest_block, 4096, true);
+        end;
+        for checksum_idx:= 0 to 1023 do
+          new_checksum:= new_checksum + BlockBuffer32[checksum_idx];
+        if (ErrorFlags > 0) then
+          break;
+      end;
+    Serial1_CRLF;
+    if new_checksum <> DFUDL.Datachecksum then begin
+      LongWordToHex(new_checksum, send_str);
+      Serial1_sendComment(s_cs + send_str);
+      LongWordToHex(DFUDL.Datachecksum, send_str);
+      Serial1_sendstringCRLF(s_expct + send_str);
+      ErrorFlags:= ErrorFlags or (1 shl ce_checksumErr);
+    end;
+    DF_QSPI_EraseDFUDLsector;
+  end else
+    ErrorFlags:= (1 shl ce_noDFUDL);
+
+  DF_Start_DSP(true); // QSPI-Zugriff abschalten und DSP starten
   SysLEDflash(500);
-  if (result = ce_noErr) and fpga_reinit then begin
+  if (ErrorFlags = 0) and fpga_reinit then begin
     SPI_InitFPGA(true);  // FPGA neu laden
     eep_BoardInfo.FPGAloaded:= SPI_CheckFPGA(false); // sperrt ggf. FPGA wenn fail
+{$IFDEF BOOTLOADER}
+    if not eep_BoardInfo.FPGAloaded then
+      ErrorFlags:= ErrorFlags or (1 shl ce_fpgaErr);
+  end;
+{$ELSE}
     if eep_BoardInfo.FPGAloaded then
       DF_LoadScanDriver // muss sofort wieder einsatzbereit sein
     else
-      result:= ce_fpgaErr;
+      ErrorFlags:= ErrorFlags or (1 shl ce_fpgaErr);
+    if ErrorFlags = 0 then
+      SPI_xc_send_cmd_processed
+    else
+      SPI_xc_send_cmd_aborted;
   end;
+{$ENDIF}
+
 end;
 
 // #############################################################################
 {$IFDEF BOOTLOADER}
 // #############################################################################
 
-function DF_CopyFirmwareFromFailsafe: t_err;
+procedure DF_CopyFirmwareFromFailsafe;
 // Firmware-Image aus DF-Failsafe-Bereich in MCU-IntFlash kopieren
 // Schaltet FPGA kurz ab, setzt eep_BoardInfo.FPGAloaded neu, liefert TRUE wenn erfolgreich
 begin
@@ -474,23 +509,17 @@ begin
   GPIO_Digital_Output(@GPIOB_BASE, _GPIO_PINMASK_10);   // F_PROG Ausgang
   F_PROG:= false;
   SAM_NRST:= false;    // SAM-MCU Reset
-  DF_Errors:= 0;
+  ErrorFlags:= 0;
   // gespeicherten DFUDL-Failsafe-Block mit Flags lesen
   if DF_is_block_programmed(c_firmware_failsafe_base_DF) then begin  // Failsafe geladen?
     DF_blocksToIntFlash(c_firmware_failsafe_base_DF, c_firmware_bcount);
-    result:= ce_noErr;
   end else
-    result:= ce_failsafeErr;
-  SPI_InitFPGA(true);
-  eep_BoardInfo.FPGAloaded:= SPI_CheckFPGA(false); // sperrt ggf. FPGA wenn fail
-  DF_StartDFU;
-  if eep_BoardInfo.FPGAloaded then
-    DF_LoadScanDriver; // muss sofort wieder einsatzbereit sein
+    ErrorFlags:= ErrorFlags or (1 shl ce_failsafeErr);
 end;
 
 // -----------------------------------------------------------------------------
 
-function DF_CopyFPGAfromFailsafe: t_err;
+procedure DF_CopyFPGAfromFailsafe;
 // FPGA-Image aus DF-Failsafe-Bereich umkopieren und neu starten,
 // falls FPGA nach Update nicht gestartet werden kann
 // Schaltet FPGA kurz ab, setzt eep_BoardInfo.FPGAloaded neu, liefert TRUE wenn erfolgreich
@@ -501,43 +530,88 @@ begin
   GPIO_Digital_Output(@GPIOB_BASE, _GPIO_PINMASK_10);   // F_PROG Ausgang
   F_PROG:= false;
   // gespeicherten DFUDL-Failsafe-Block mit Flags lesen
+  ErrorFlags:= 0;
   if DF_is_block_programmed(c_FPGA_failsafe_base_DF) then begin  // Failsafe geladen?
     DF_unprotect;
-    result:= ce_noErr;
+    LEDactivity:= false; // _ON
     for block_idx:= 0 to c_FPGA_bcount - 1 do begin
-      SysLEDflash(50); // _ON
       DF_ReadBlock(c_FPGA_failsafe_base_DF + block_idx, 4096);
-      LEDactivity:= true;   // OFF
       if DF_EraseBlock(c_FPGA_base_DF + block_idx) then
         DF_WriteBlock(c_FPGA_base_DF + block_idx, 4096, true)
       else
-        result:= ce_DFeraseErr;
+        break;
     end;
     // Scan Driver von Failsafe
     for block_idx:= 0 to 1 do begin
-      SysLEDflash(50); // _ON
       DF_ReadBlock(c_scan_failsafe_base_DF + block_idx, 4096);
-      LEDactivity:= true;   // OFF
       if DF_EraseBlock(c_scan_base_DF + block_idx) then
         DF_WriteBlock(c_scan_base_DF + block_idx, 4096, true)
       else
-        result:= ce_DFeraseErr;
+        break;
     end;
+    LEDactivity:= true;   // OFF
     DF_protect;
     SysLEDflash(500); // _ON
     // FPGA neu laden
   end else
-    result:= ce_failsafeErr;
-  SPI_InitFPGA(true);
-  eep_BoardInfo.FPGAloaded:= SPI_CheckFPGA(false); // sperrt ggf. FPGA wenn fail
-  DF_StartDFU;
-  if eep_BoardInfo.FPGAloaded then
-    DF_LoadScanDriver; // muss sofort wieder einsatzbereit sein
+    ErrorFlags:= ErrorFlags or (1 shl ce_failsafeErr);
 end;
 
 
 // #############################################################################
+{$ELSE}
+// #############################################################################
+
+
+// #############################################################################
+//
+//     ######   #######  ########  ##    ##       ##      ## #### ######## ####
+//    ##    ## ##     ## ##     ##  ##  ##        ##  ##  ##  ##  ##        ##
+//    ##       ##     ## ##     ##   ####         ##  ##  ##  ##  ##        ##
+//    ##       ##     ## ########     ##          ##  ##  ##  ##  ######    ##
+//    ##       ##     ## ##           ##          ##  ##  ##  ##  ##        ##
+//    ##    ## ##     ## ##           ##          ##  ##  ##  ##  ##        ##
+//     ######   #######  ##           ##           ###  ###  #### ##       ####
+//
+// #############################################################################
+
+
+procedure DF_CopyWifiFromQSPI();
+// DFU-File direkt aus QSPI kopieren, hat ggf. keine DFU-Prefixes
+const
+  s_msg1 = 'WIFI Update';
+  s_msg2 = 'Running...';
+begin
+  TFT_TWI_CmdToESP(TWI_ESPCMD_DRAW_WIFI_RCVD);
+  DF_unprotect;
+  if LCD_TWI_present then begin
+    LCD_TWI_Clr;
+    LCD_TWI_WriteStr(s_msg1);
+    LCD_TWI_ClrEOL;
+    LCD_TWI_XY(0, 1);
+    LCD_TWI_WriteStr(s_msg2);
+  end;
+  // Überprüfe ersten Block auf DFU image (vertauschte Byte-Reihenfolge in Words)
+  DF_CopyUpdateFromQSPI(false); // DFU-Image aus SAM lesen und interpretieren, aber nicht im Bootloader, damit auch Firmware geflasht werden kann
+  MenuRefresh:= true;
+  TFT_TWI_CmdToESP(TWI_ESPCMD_DRAW_DONE);
+end;
+
+// #############################################################################
 {$ENDIF}
+// #############################################################################
+
+
+// #############################################################################
+//
+//    ######## ########   ######      ###          ########  ######## 
+//    ##       ##     ## ##    ##    ## ##         ##     ## ##       
+//    ##       ##     ## ##         ##   ##        ##     ## ##       
+//    ######   ########  ##   #### ##     ##       ##     ## ######   
+//    ##       ##        ##    ##  #########       ##     ## ##       
+//    ##       ##        ##    ##  ##     ##       ##     ## ##       
+//    ##       ##         ######   ##     ##       ########  ##       
+//
 // #############################################################################
 
 function DF_busy: Byte;
@@ -618,7 +692,9 @@ end;
 function DF_EraseBlock(block_nr: Word): boolean;
 // L�sche 4-KByte-Block im DF
 // liefert TRUE wenn erfolgreich
-const s_msg = '/ DF erase FAILED at #';
+{$IFNDEF BOOTLOADER}
+const s_msg = 'DF erase ERR at #';
+{$ENDIF}
 begin
   DF_wen;
   F_FCS_B:= false;
@@ -627,13 +703,17 @@ begin
   F_FCS_B:= true;
   result:= (DF_busy and $20) = 0;
   if not result then begin
-    Serial1_sendstringCRLF(s_msg + IntToStrTrim(block_nr));
-    inc(DF_Errors);
+{$IFNDEF BOOTLOADER}
+    Serial1_sendCommentCRLF(s_msg + IntToStrTrim(block_nr));
+{$ENDIF}
+    ErrorFlags:= ErrorFlags or (1 shl ce_DFeraseErr);
   end;
 end;
 
 procedure DF_ReadBlock(block_nr, block_len: Word);
-const s_msg = '/ DF read block #';
+{$IFDEF DEBUG_DF}
+const s_msg = 'DF read block #';
+{$ENDIF}
 var my_idx: Word; df_addr: DWord;
 //Lese BlockArray aus DataFlash, max. 4096 bytes
 begin
@@ -646,8 +726,7 @@ begin
     BlockBuffer8[my_idx]:= Byte(SPI2_Read(0));
   F_FCS_B:= true;
 {$IFDEF DEBUG_DF}
-  if InitMsgEnable then
-    Serial1_sendstringCRLF(s_msg + IntToStrTrim(block_nr));
+  Serial1_sendCommentCRLF(s_msg + IntToStrTrim(block_nr));
   DF_BlockContent_msg(block_len);
 {$ENDIF}
 end;
@@ -657,7 +736,9 @@ function DF_VerifyBlock(block_nr, block_len: Word): Boolean;
 var my_idx: Word; df_addr: DWord;
 //veriviziert BlockArray mit DataFlash, max. 4096 bytes
 // liefert TRUE wenn erfolgreich
-const s_msg = '/ DF verify FAILED at #';
+{$IFNDEF BOOTLOADER}
+const s_msg = 'DF verify ERR at #';
+{$ENDIF}
 begin
   result:= true;
   DF_busy;
@@ -672,8 +753,10 @@ begin
   end;
   F_FCS_B:= true;
   if not result then begin
-    Serial1_sendstringCRLF(s_msg + IntToStrTrim(block_nr));
-    inc(DF_Errors);
+{$IFNDEF BOOTLOADER}
+    Serial1_sendCommentCRLF(s_msg + IntToStrTrim(block_nr));
+{$ENDIF}
+    ErrorFlags:= ErrorFlags or (1 shl ce_verifyErr);
   end;
 end;
 
@@ -681,7 +764,9 @@ function DF_WriteBlock(block_nr, block_len: word; do_verify: Boolean): boolean;
 // Sende BlockArray mit (block_len) Bytes an DataFlash
 // liefert TRUE wenn erfolgreich
 // Es k�nnen max. 256 Bytes auf einmal geschrieben werden
-const s_msg = '/ DF write FAILED at #';
+{$IFNDEF BOOTLOADER}
+const s_msg = 'DF write ERR at #';
+{$ENDIF}
 var
   my_idx, my_pageidx, my_block_idx: Word;
   df_status: Byte;
@@ -710,8 +795,10 @@ begin
   end;
   result:= (df_status and $20) = 0;
   if not result then begin
-    Serial1_sendstringCRLF(s_msg + IntToStrTrim(block_nr));
-    inc(DF_Errors);
+{$IFNDEF BOOTLOADER}
+    Serial1_sendCommentCRLF(s_msg + IntToStrTrim(block_nr));
+{$ENDIF}
+    ErrorFlags:= ErrorFlags or (1 shl ce_DFwriteErr);
   end;
   if do_verify then
     DF_VerifyBlock(block_nr, block_len);
@@ -750,38 +837,6 @@ begin
   MenuRefresh:= true;
 end;
 
-procedure DF_CopyFromQSPI(dest_block, block_count: Word);
-// BIN- oder DAT-File direkt aus QSPI kopieren
-const 
-  s_msg1 = 'WIFI Update';
-  s_msg2 = 'Running...';
-var
-  my_idx: Word;
-begin
-  DF_unprotect;
-  if block_count = 0 then
-    exit;
-  if LCD_TWI_present then begin
-    LCD_TWI_Clr;
-    LCD_TWI_WriteStr(s_msg1);
-    LCD_TWI_ClrEOL;
-    LCD_TWI_XY(0, 1);
-    LCD_TWI_WriteStr(s_msg2);
-  end;
-  DF_ena_QSPI; // QSPI freischalten
-  Serial1_sendstring(s_dfu_1);
-  for my_idx:= 0 to block_count - 1 do begin
-    if my_idx = 0 then
-      DF_SAM_ReadFirstBlock(c_DFU_base_SAM)
-    else
-      DF_SAM_ReadNextBlock();
-    if DF_EraseBlock(dest_block + my_idx) then
-      DF_WriteBlock(dest_block + my_idx, 4096, true);
-  end;
-  Serial1_CRLF;
-  DF_Start_DSP;
-  MenuRefresh:= true;
-end;
 
 // #############################################################################
 // ###                         DF to  AutoInc                                ###
@@ -858,11 +913,11 @@ procedure DF_ProcessBlocks(start_block: Word; byte_count : DWord;
 var block_idx, last_block, bytes_per_block: Word;
   bytes_pending: DWord;
 begin
-  DF_Errors:= 0;
+  ErrorFlags:= 0;
   last_block:= start_block + Word((byte_count - 1) div 4096);
 {$IFDEF DEBUG_DF}
   if InitMsgEnable then begin
-    Serial1_sendstring('/ DF read blocks from ' + IntToStrTrim(start_block));
+    Serial1_sendComment('DF read blocks from ' + IntToStrTrim(start_block));
     Serial1_sendstring(' to ' + IntToStrTrim(last_block));
     Serial1_sendstringCRLF(', bytes to read: ' + IntToStrTrim(byte_count));
   end;
@@ -881,14 +936,9 @@ begin
 end;
 
 
-
 // #############################################################################
 {$IFDEF BOOTLOADER}
 // #############################################################################
-
-procedure DF_LoadScanDriver;
-begin
-end;
 
 procedure DF_BlocksToIntFlash(start_block: Word; block_count: Word);
 var block_idx, dest_idx: Word;
@@ -896,12 +946,15 @@ begin
   DF_FirmwareChecksum:= 0;              // TODO!
 //  DF_ProcessBlocks geht hier nicht, weil Ziel-Block nicht Start-Block ist
   dest_idx:= 0;
+  ErrorFlags:= 0;
   for block_idx:= start_block to start_block + block_count - 1 do begin
-    SysLEDflash(50); // _ON
     DF_ReadBlock(block_idx, 4096);
     IFL_StoreIntFlash_Proc(dest_idx, 4096);
     inc(dest_idx);
+    if ErrorFlags <> 0 then
+      break;
   end;
+  Serial1_CRLF;
 end;
 
 // #############################################################################
@@ -911,7 +964,7 @@ end;
 procedure DF_LoadScanDriver;
 begin
 {$IFDEF DEBUG_DF}
-  Serial1_sendstringCRLF('/ DF load scan driver');
+  Serial1_sendCommentCRLF('DF load scan driver');
 {$ENDIF}
   SPI_AutoIncSetup(c_lc_scan_driver);
   DF_ProcessBlocks(c_scan_base_DF, c_scan_len, @DF_LC32_Proc);
@@ -922,38 +975,32 @@ end;
 procedure DF_LoadTapering(taper: Word);
 begin
 {$IFDEF DEBUG_DF}
-  Serial1_sendstringCRLF('/ DF load tapering #' + IntToStrTrim(taper));
+  Serial1_sendCommentCRLF('DF load tapering #' + IntToStrTrim(taper));
 {$ENDIF}
-{$IFNDEF BOOTLOADER}
   SPI_AutoIncSetup(c_lc_tapering);
   DF_ProcessBlocks(c_taper_base_DF + taper, c_taper_len, @DF_LC32_ProcTaper);
   SPI_AutoIncReset(c_lc_tapering);
-{$ENDIF}
 end;
 
 procedure DF_LoadWaveset(waveset: Word);
 begin
 {$IFDEF DEBUG_DF}
-  Serial1_sendstringCRLF('/ DF load waveset #' + IntToSTrTrim(waveset));
+  Serial1_sendCommentCRLF('DF load waveset #' + IntToSTrTrim(waveset));
 {$ENDIF}
-{$IFNDEF BOOTLOADER}
   SPI_AutoIncSetup(c_lc_waveset);
   DF_ProcessBlocks(c_waveset_base_DF + (waveset * 4), c_waveset_len, @DF_LC16_Proc);
   SPI_AutoIncReset(c_lc_waveset);
-{$ENDIF}
 end;
 
 procedure DF_LoadFIRcoeff;
 begin
 {$IFDEF DEBUG_DF}
-  Serial1_sendstringCRLF('/ DF load FIR coeff');
+  Serial1_sendCommentCRLF('DF load FIR coeff');
 {$ENDIF}
-{$IFNDEF BOOTLOADER}
   // 15 -> 2: FIR filter (32 Bit breite Daten!)
   SPI_AutoIncSetup(c_lc_fir_coeff);
   DF_ProcessBlocks(c_coeff_base_DF, c_fir_len, @DF_LC32_Proc);
   SPI_AutoIncReset(c_lc_fir_coeff);
-{$ENDIF}
 end;
 
 procedure DF_LoadCCarray(cc_set: Word);
@@ -962,9 +1009,8 @@ const failed_str = 'CC invalid!';
 // cc_set 0..11
 begin
 {$IFDEF DEBUG_DF}
-  Serial1_sendstringCRLF('/ DF CCarrFromDF ' + ByteToStrTrim(cc_set));
+  Serial1_sendCommentCRLF('DF CCarrFromDF ' + ByteToStrTrim(cc_set));
 {$ENDIF}
-{$IFNDEF BOOTLOADER}
   DF_readblock(c_midicc_base_DF + cc_set, c_midicc_len);
   // BlockArray enth�lt jetzt Block aus 4 x 768 Parametern
   // CH- und CC-Nummern sowie min und max
@@ -992,7 +1038,6 @@ begin
     end;
   end else
     MIDIset_CCdisplayedName:= failed_str;
-{$ENDIF}
 end;
 
 // #############################################################################

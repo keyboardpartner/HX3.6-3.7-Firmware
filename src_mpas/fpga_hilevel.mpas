@@ -1502,10 +1502,11 @@ begin
     init_boardinfo:= true;
   end;
 
-  if SPI_CheckFPGA(false) then begin
+  if SPI_CheckFPGA(true) then begin
     eep_BoardInfo.InitFlag:= c_magic_flag_DW;
     eep_BoardInfo.Valid:= true;
     eep_BoardInfo.FPGAloaded:= true;
+    eep_BoardInfo.FirmwareVersion:= c_firmwareversion;
     FH_LicenceToFPGA;
     eep_BoardInfo.FPGAsernum:= SPI_fpga_xfer_32(242, 0, false);  // FPGA Sernum
     Serial1_sendstring(fpga_ok_str);

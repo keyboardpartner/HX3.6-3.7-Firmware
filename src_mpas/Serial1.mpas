@@ -23,6 +23,13 @@ procedure Serial1_sendstring(var send_string: String);
 procedure Serial1_sendstringCRLF(var send_string: String);
 procedure Serial1_sendIntValCRLF(pval: Integer);
 procedure Serial1_sendIntVal(pval: Integer);
+procedure Serial1_sendByte(pval: Byte);
+procedure Serial1_sendWordHex(pval: Word);
+
+procedure Serial1_sendCommentPrefix;
+procedure Serial1_sendCommentCRLF(var send_string: String);
+procedure Serial1_sendComment(var send_string: String);
+
 procedure Serial1_CRLF;
 procedure Serial1_BLprompt;
 procedure Serial1_DivLine;
@@ -53,7 +60,7 @@ var
 procedure Serial1_DivLine;
 var idx: Word;
 begin
-  Serial1_sendstring(s_prefix_str);
+  Serial1_sendCommentPrefix;
   for idx:= 1 to 48 do
     Serial1_sendchar('-');
   Serial1_CRLF;
@@ -167,6 +174,26 @@ begin
   Serial1_sendchar(#10);
 end;
 
+procedure Serial1_sendCommentPrefix;
+begin
+  Serial1_sendchar('/');
+  Serial1_sendchar(#32);
+end;
+
+procedure Serial1_sendCommentCRLF(var send_string: String);
+begin
+  Serial1_sendCommentPrefix;
+  Serial1_sendstring(send_string);
+  Serial1_sendchar(#13);
+  Serial1_sendchar(#10);
+end;
+
+procedure Serial1_sendComment(var send_string: String);
+begin
+  Serial1_sendCommentPrefix;
+  Serial1_sendstring(send_string);
+end;
+
 procedure Serial1_CRLF;
 begin
   Serial1_sendchar(#13);
@@ -174,7 +201,7 @@ begin
 end;
 
 procedure Serial1_sendIntVal(pval: Integer);
-var send_str: String[5];
+var send_str: String[6];
 begin
   IntToStr(pval, send_str);
   ltrim(send_str);
@@ -182,17 +209,31 @@ begin
 end;
 
 procedure Serial1_sendIntValCRLF(pval: Integer);
-var send_str: String[5];
+var send_str: String[6];
 begin
-  IntToStr(pval, send_str);
-  ltrim(send_str);
-  Serial1_sendstringCRLF(send_str);
+  Serial1_sendIntVal(pval);
+  Serial1_CRLF;
 end;
+
+procedure Serial1_sendByte(pval: Byte);
+var send_str: String[4];
+begin
+  ByteToStr(pval, send_str);
+  Serial1_sendstring(send_str);
+end;
+
+procedure Serial1_sendWordHex(pval: Word);
+var send_str: String[6];
+begin
+  WordToHex(pval, send_str);
+  Serial1_sendchar('$');
+  Serial1_sendstring(send_str);
+end;
+
 
 procedure Serial1_BLprompt;
 const  s_prompt = 'BL>';  
 begin
-  Serial1_CRLF;
   Serial1_sendstring(s_prompt);
 end;
 

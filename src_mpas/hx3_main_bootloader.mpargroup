@@ -1,6 +1,6 @@
 [PROJECTS]
 Count=2
-Project0=bootloader.mppar
-Project1=PWM.mppar
+Project0=HX37_firmware.mppar
+Project1=HX37_bootloader.mppar
 [ActiveProject]
-Index=0
+Index=1

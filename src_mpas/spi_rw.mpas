@@ -13,7 +13,7 @@
 
 unit SPI_rw;
 
-uses const_def, edit_vals, intflash, twi_systimer, var_def, serial1, avrco_compat;
+uses const_def, edit_vals, intflash, twi_systimer, var_def, serial1, avrco_compat, lcd_twi;
 
   function SPI_InitFPGA(fprog_pulse: Boolean): Boolean;
   function SPI_CheckFPGA(msg_on: Boolean): Boolean;
@@ -26,75 +26,91 @@ uses const_def, edit_vals, intflash, twi_systimer, var_def, serial1, avrco_compa
   function SPI_fpga_rw_word(spi_wr: Word): Word;
   function SPI_fpga_rw_24(spi_wr_dw: DWord): DWord;
   function SPI_fpga_rw_32(spi_wr_dw: DWord): DWord;
-
-  // Transfers mit Register-Select
   procedure SPI_fpga_send_byte(const reg: Byte; const data_b: Byte);
-{$IFNDEF BOOTLOADER}
+
+  procedure SPI_xc_flush_rxbuf();
+  // Transfers mit Register-Select
+{$IFDEF BOOTLOADER}
+  function SPI_CheckFirmware(msg_on: Boolean): Boolean;
+{$ELSE}
   procedure SPI_fpga_send_scaled_byte(reg, data_b: Byte; scale_100: Word);
   procedure SPI_fpga_send_doubled_byte(reg, data_b: Byte);
   procedure SPI_fpga_send_volume_byte(reg, data_b: Byte);
   procedure SPI_fpga_send_log_byte(reg, data_b: Byte);
 
-  // Neue RS-Commands
+  // Neue RS-Commands für Datenaustausch mit ESP32 über FPGA-Exchange-FIFO
   function SPI_xc_getstatus(): Byte;
+  function SPI_xc_wait_ack(timeout: Word): boolean;
   function SPI_xc_setcmd(reg: Byte): Byte;
-  function SPI_xc_readram(): boolean;
-  procedure SPI_xc_writeram(len: Word; msg_type: Word);
+  function SPI_xc_readfifo(): boolean;
+  procedure SPI_xc_writefifo(len: Word; msg_type: Word);
   procedure SPI_xc_requestEditArray;
   procedure SPI_xc_requestExtdArray;
-  procedure SPI_xc_interpret_data;
+  procedure SPI_xc_send_binarycmd(param: Word; value: Word);
+  // procedure SPI_xc_fifotest();
+  procedure SPI_xc_sendEditArray();
+  procedure SPI_xc_sendExtendedArray();
 
+  procedure SPI_dump_buf(start_addr, len: Word);
   procedure SPI_dump_xchgbuf(start_addr, len: Word);
+  procedure SPI_xc_send_cmd_processed();
+  procedure SPI_xc_send_cmd_aborted();
 {$ENDIF}
-
+  procedure SPI_SendBuf32(const len_dwords: Word); // für PicoBlaze und Taper(!)
+  procedure SPI_SendBuf16(const len_words: Word);  // für FIR und DDS
+  procedure SPI_SendBuf8(const len_bytes: Word);   // für Drawbars und andere
   procedure SPI_fpga_send_word(reg: Byte; data_w: word);
+  procedure SPI_AutoIncSetup(const target: Word);
+  procedure SPI_AutoIncReset(const target: Word);
+
   function SPI_fpga_xfer_24(reg: Byte; data_dw: dword; write_ena: Boolean): DWord;
   function SPI_fpga_xfer_32(reg: Byte; data_dw: dword; write_ena: Boolean): DWord;
   function SPI_fpga_xfer_16(reg: Byte; data_w: word; write_ena: Boolean): Word;
   function SPI_fpga_xfer_8(reg: Byte; data_b: byte; write_ena: Boolean): Byte;
 
-  procedure SPI_AutoIncSetup(const target: Word);
-  procedure SPI_AutoIncReset(const target: Word);
-  procedure SPI_SendBuf32(const len_dwords: Word); // f�r PicoBlaze und Taper(!)
-  procedure SPI_SendBuf16(const len_words: Word);  // f�r FIR und DDS
-  procedure SPI_SendBuf8(const len_bytes: Word);   // f�r Drawbars und andere
-
 const
 // Commands
-  c_xcmd_ack_by_receiver = 245;  // Setzt Status-Bit 0 ACK für die Gegenseite
+  c_xcmd_done = 237;  // Löscht NAK_ERR und ACK-Bits 0 und 1
+  c_xcmd_nak_err = 238;  // Löscht Status-Bit 0 ACK, setzt Bit 1
+  c_xcmd_ack = 239;  // Setzt Status-Bit 0, löscht Bit 1
   c_xcmd_status_read = 247;  // 
   c_xcmd_xchng_read = 248;  // gefolgt von bis zu 2048 Null-Bytes zum Lesen per SPI
   c_xcmd_xchng_write = 249;  // gefolgt von bis zu 2048 zu schreibenden Daten-Bytes, löscht eigenes ACK
-  c_xcmd_bus_disable = 250;  // 
+  c_xcmd_flash_disable = 250;  // 
   c_xcmd_enable_df = 251;  // Chip-Zugriff /CS über /DF
   c_xcmd_enable_qspi = 252;  // Chip-Zugriff /CS über /DF
   c_xcmd_bus_to_esp32 = 253;  // HX3 Sound Engine to ESP32, ACK from ST32F MCU
-  c_xcmd_nak_by_receiver = 254;  // Löscht Status-Bit 0 ACK für die Gegenseite
-  c_xcmd_bus_to_mcu = 255;  // HX3 Sound Engine to MCU, ACK from ESP32
-
+  c_xcmd_bus_to_mcu = 254;  // HX3 Sound Engine to MCU, ACK from ESP32
 
 // Status Masks
-  c_xsta_ack_by_receiver_mask = 1;  // HX3 Sound Engine to MCU, ACK from ESP32
-  c_xsta_rxbuf_got_data_mask = 2;  // 
-  c_xsta_txbuf_still_filled_mask = 4;  // 1 wenn Gegenseite letzten Befehl bestätigt hat
-  c_xsta_bus_on_mcu_mask = 8;  // 1 wenn Daten abgeholt werden können
-  c_xsta_bus_on_esp_mask = 16;  // 1 wenn noch Daten im Sende-Buffer stehen, d.h. warten bis Abholung erfolgt
-  c_xsta_flash_on_mask = 32;  // Bus an MCU zugewiesen
-
+  c_xsta_ack_mask = 1;  // 1 wenn Gegenseite letzten Befehl bestötigt hat
+  c_xsta_nak_err_mask = 2;  // Fehler, nicht akzeptiert
+  c_xsta_rxbuf_data_present_mask = 4;  // 1 wenn Daten abgeholt werden können
+  c_xsta_txbuf_unread_mask = 8;  // 1 wenn noch Daten im Sende-Buffer stehen, d.h. warten bis Abholung erfolgt
+  c_xsta_bus_on_mcu_mask = 16;  // Bus an MCU zugewiesen
+  c_xsta_bus_on_esp_mask = 32;  // Bus an ESP zugewiesen
+  c_xsta_flash_on_mask = 64;  // Bus mit DF oder QSPI verbunden
+  c_xsta_always_1_mask = 128;  // ID-Bit, immer 1
 
 // Message Header Types
-  c_xmsg_binary_cmd: Word = 1;  // Binäre Befehle Param/Value
+  c_xmsg_set_cmd: Word = 1;  // Binäre Befehle Param/Value
   c_xmsg_string_cmd: Word = 2;  // String-Befehl(e) Param="String"
-  c_xmsg_edit_arr: Word = 3;  // Enthält komplettes Edit Array 512 Bytes
-  c_xmsg_extd_arr: Word = 4;  // Enthält komplettes Extd Array 1536 Bytes
-  c_xmsg_voice_upper: Word = 5;  // Voice-Daten (15 Drawbars als Bytes)
-  c_xmsg_voice_lower: Word = 6;  // Voice-Daten (15 Drawbars als Bytes)
-  c_xmsg_voice_pedal: Word = 7;  // Voice-Daten (15 Drawbars als Bytes)
-  c_xmsg_tabs: Word = 8;  // Alle Schalter und Tabs ab 1128
-  c_xmsg_knobs: Word = 9;  // Alle Knobss ab 1264
+  c_xresp_edit_arr: Word = 3;  // Enthält komplettes Edit Array 512 Bytes
+  c_xresp_extd_arr: Word = 4;  // Enthält komplettes Extd Array 1536 Bytes
+  c_xresp_voice_upper: Word = 5;  // Voice-Daten (15 Drawbars als Bytes)
+  c_xresp_voice_lower: Word = 6;  // Voice-Daten (15 Drawbars als Bytes)
+  c_xresp_voice_pedal: Word = 7;  // Voice-Daten (15 Drawbars als Bytes)
+  c_xresp_tabs: Word = 8;  // Alle Schalter und Tabs ab 1128
+  c_xresp_boardinfo: Word = 9;  // Board-Info-Struct
 
+  c_xresp_data: Word = 10;  // Arbiträre Daten
+  c_xresp_single: Word = 12;  // Antwort auf Request mit Wert
 
-// Message Header Requests
+  c_xmsg_cmd_aborted: Word = 14;  // Letzter Befehl (z.B. Update) wg. Fehler abgebrochen
+  c_xmsg_cmd_processed: Word = 15;  // Letzter Befehl (z.B. Update) erfolgreich beendet
+
+// Message Request Header Types
+  c_xreq_val: Word = 16;  // Parameter-Anfrage ("1000?")
   c_xreq_edit_arr: Word = 19;  // Fordere komplettes Edit Array an, 512 Bytes
   c_xreq_extd_arr: Word = 20;  // Fordere komplettes Extd Array an, 1536 Bytes
   c_xreq_voice_upper: Word = 21;  // Voice-Daten (15 Drawbars als Bytes)
@@ -102,6 +118,8 @@ const
   c_xreq_voice_pedal: Word = 23;  // Voice-Daten (15 Drawbars als Bytes)
   c_xreq_tabs: Word = 24;  // Alle Schalter und Tabs ab 1128
   c_xreq_knobs: Word = 25;  // Alle Knobs ab 1264
+  c_xreq_boardinfo: Word = 26;  // Alle Knobs ab 1264
+
 
 type
   t_xc_rec = record
@@ -150,7 +168,7 @@ var
 // -----------------------------------------------------------------------------
 
 procedure SPI_DeInitFPGA;
-// SPI #2 f�r FPGA-IO abschalten, alle Portpins freigeben
+// SPI #2 für FPGA-IO abschalten, alle Portpins freigeben
 begin
   SPI2_DeInit();
   GPIO_Digital_Input(@GPIOA_BASE, _GPIO_PINMASK_8);  // F_QSPI_ENA
@@ -165,26 +183,26 @@ begin
                                 or _GPIO_PINMASK_12  // QSPI Reset
                                 or _GPIO_PINMASK_13  // SAM Reset
                                 );
+  CheckFlags.FPGAloaded:= false;
 end;
 
 procedure SPI_ShutDownFPGA;
-// FPGA abschalten, z.B. f�r Erstprogrammierung DSP
+// FPGA abschalten, z.B. für Erstprogrammierung DSP
 begin
   F_QSPI_ENA:= false;  // Select QSPI SAM Flash = FALSE, normaler Betrieb
   GPIO_Digital_Output(@GPIOB_BASE, _GPIO_PINMASK_10);   // F_PROG
   F_PROG:= false;
   QFL_NRST:= true;
   SAM_NRST:= true;
+  CheckFlags.FPGAloaded:= false;
 end;
 
 function SPI_CheckFPGA(msg_on: Boolean): Boolean;
 // liefert TRUE wenn erfolgreich
 // Nicht ausf�hren nach DF_SAM_Init, keine Zugriffe auf QSPI
 var status_dword: DWord;
-  a_str: String[8];
 const
-  fpga_date_str = '/ FPGA check, date code: $';
-  fpga_failed_str = ' FAILED';
+  s_fpga_date = 'FPGA check, date code: $';
 begin
   F_QSPI_ENA:= false;  // Select QSPI SAM Flash = FALSE, normaler Betrieb
   status_dword:= SPI_fpga_xfer_32(3, 0, false);
@@ -193,35 +211,36 @@ begin
     SPI_ShutDownFPGA;
     result:= false;
   end else begin
+    SPI_xc_flush_rxbuf();
     SPI_fpga_send_byte(240, 0); // Trigger DNA Read
 {$IFDEF BOOTLOADER}
     SPI_fpga_send_byte(246, 1); // Set DSP ROW01 bits = 1, Bootloader aktiv
 {$ELSE}
     SPI_fpga_send_byte(246, 0); // Set DSP ROW01 bits = 0, Bootloader inaktiv
+    QFL_NRST:= true;
+    SAM_NRST:= true;
 {$ENDIF}
     result:= true;
   end;
-  QFL_NRST:= true;
-  SAM_NRST:= true;
-  if msg_on then begin
-    LongWordToHex(status_dword, a_str);
-    Serial1_CRLF;
-    Serial1_sendstring(fpga_date_str + a_str);
+  if (not result) or msg_on then begin
+    LongWordToHex(status_dword, debug_str);
+    Serial1_sendComment(s_fpga_date + debug_str);
     if not result then
-      Serial1_sendstring(fpga_failed_str);
+      Serial1_sendstring(s_failed);
     Serial1_CRLF;
   end;
+  CheckFlags.FPGAloaded:= result;
 end;
 
 
 function SPI_InitFPGA(fprog_pulse: Boolean): Boolean;
-// Warten auf FPGA DONE und SPI #2 f�r FPGA-IO einrichten
+// Warten auf FPGA DONE und SPI #2 für FPGA-IO einrichten
 // liefert TRUE wenn erfolgreich (F_DONE und Versionsdatum �berpr�ft)
+const
+  s_init_fpga = 'FPGA Init';
 begin
   result:= false;
-{$IFDEF DEBUG_INITS}
-  Serial1_sendstringCRLF('/ SPI (FPGA) Init ');
-{$ENDIF}
+  Serial1_sendCommentCRLF(s_init_fpga);
   GPIO_Digital_Output(@GPIOA_BASE, _GPIO_PINMASK_8); // F_QSPI_ENA
   GPIO_Digital_Input(@GPIOB_BASE, _GPIO_PINMASK_2    // F_DONE
                                or _GPIO_PINMASK_10   // F_PROG
@@ -272,18 +291,75 @@ begin
 {$IFNDEF BOOTLOADER}
   SPI_xc_setcmd(c_xcmd_bus_to_mcu); // HX3-SPI Bus auf MCU schalten
 {$ENDIF}
+  SPI_xc_flush_rxbuf();
   SPI_fpga_send_byte(240, 0); // Trigger DNA Read
 {$IFDEF BOOTLOADER}
   SPI_fpga_send_byte(246, 1); // Set DSP ROW01 bits = 1, Bootloader aktiv
+  QFL_NRST:= true;
 {$ELSE}
   SPI_fpga_send_byte(246, 0); // Set DSP ROW01 bits = 0, Bootloader inaktiv
-{$ENDIF}
   SPI_ResetScan;
   QFL_NRST:= true;
   SAM_NRST:= true;
+{$ENDIF}
+  CheckFlags.FPGAloaded:= result;
   mDelay(200);  // DSP bootet
 end;
 
+{$IFDEF BOOTLOADER}
+
+function SPI_CheckFirmware(msg_on: Boolean): Boolean;
+// liefert TRUE wenn Firmware vorhanden
+const
+  msg_fw_str  = 'FW check, start:';
+  msg_vec_str = 'Main VTOR = $';
+  msg_dots = '...';
+var
+  ptr_dword: ^Dword;
+  rd_Dword: Dword;
+  a_str: String[16];
+begin
+  result:= true;
+  if msg_on then begin
+    Serial1_DivLine;
+    Serial1_sendCommentCRLF(msg_fw_str);
+    Serial1_sendComment('$');
+    ptr_dword:= FIRMWARE_START;
+    for idx:= 0 to 3 do begin
+      rd_Dword:= ptr_dword^;
+      LongWordToHex(rd_Dword, a_str);
+      if msg_on then
+        Serial1_sendstring(a_str + ', $');
+      inc(ptr_dword);
+    end;
+    if msg_on then begin
+      Serial1_sendstringCRLF(msg_dots);
+      Serial1_sendComment(msg_vec_str);
+    end;
+    rd_Dword:= VEC_TABLE_START;
+    LongWordToHex(rd_Dword, a_Str);
+    Serial1_sendstringCRLF(a_str);
+    Serial1_sendComment('$');
+    ptr_dword:= rd_Dword;
+    for idx:= 0 to 3 do begin
+      rd_Dword:= ptr_dword^;
+      LongWordToHex(rd_Dword, a_str);
+      if msg_on then
+        Serial1_sendstring(a_str + ', $');
+      inc(ptr_dword);
+    end;
+    Serial1_sendstringCRLF(msg_dots);
+    Serial1_DivLine;
+  end;
+  ptr_dword:= VEC_TABLE_START;
+  if (ptr_dword^ = $FFFFFFFF) or (ptr_dword^ = 0) then
+    result:= false;
+  ptr_dword:= FIRMWARE_START;
+  if (ptr_dword^ = $FFFFFFFF) or (ptr_dword^ = 0) then
+    result:= false;
+  CheckFlags.FirmwareLoaded:= result;
+end;
+{$ENDIF}
 
 procedure SPI_clear_fifo;
 // MIDI-Fifo leer lesen
@@ -320,7 +396,7 @@ begin
 end;
 
 function SPI_fpga_rw_24(spi_wr_dw: DWord): DWord;
-// F�r LC-Daten an PicoBlaze (18 Bit)
+// für LC-Daten an PicoBlaze (18 Bit)
 begin
   wr_dword:= spi_wr_dw;
   F_DS:= false;                  // Data Select Pin
@@ -362,6 +438,7 @@ begin
 end;
 
 {$IFNDEF BOOTLOADER}
+
 procedure SPI_fpga_send_scaled_byte(reg, data_b: Byte; scale_100: Word);
 // Wert mit Prozentzahl skalieren
 begin
@@ -377,7 +454,7 @@ begin
 end;
 
 procedure SPI_fpga_send_volume_byte(reg, data_b: Byte);
-// 0..127 auf 0..252 quadriert f�r Lautst�rkeregelung
+// 0..127 auf 0..252 quadriert für Lautst�rkeregelung
 begin
   SPI_fpga_regsel(reg, true);
   temp_w:= (Word(data_b) * Word(data_b)) div 64;
@@ -430,7 +507,7 @@ begin
 end;
 
 procedure SPI_AutoIncSetup(target: Word);
-// AutoInc vorbereiten: L�nge, Start an SPI �bermitteln
+// AutoInc vorbereiten: Länge, Start an SPI �bermitteln
 begin
   SPI_AutoIncReset(target);
   SPI_fpga_regsel($80, true);   // SPI Wite Enable, SPI-Register Adress-Reset
@@ -445,7 +522,7 @@ begin
 end;
 
 procedure SPI_SendBuf16(len_words: Word);
-// 16-Bit-Werte f�r DDS Wavesets
+// 16-Bit-Werte für DDS Wavesets
 // SPI_AutoIncSetup muss ausgef�hrt sein!
 var lc_word: Word;
   arr16_ptr: ^Word;
@@ -472,7 +549,7 @@ begin
   end;
 end;
 
-// ################################################################################
+// #############################################################################
 //
 //    ######## ##     ##  ######  ##     ##        ######  ##     ## ########
 //    ##        ##   ##  ##    ## ##     ##       ##    ## ###   ### ##     ##
@@ -482,11 +559,9 @@ end;
 //    ##        ##   ##  ##    ## ##     ##       ##    ## ##     ## ##     ##
 //    ######## ##     ##  ######  ##     ##        ######  ##     ## ########
 //
-// ################################################################################
+// #############################################################################
 
-{$IFNDEF BOOTLOADER}
-
-// RS-Commands, neues QSPI-Connect f�r ESP32
+// RS-Commands, neues QSPI-Connect für ESP32
 
 function SPI_xc_setcmd(reg: Byte): Byte;
 begin
@@ -502,11 +577,32 @@ begin
   F_RS:= true;
 end;
 
+// #############################################################################
+{$IFNDEF BOOTLOADER}
+// #############################################################################
+
 function SPI_xc_wait_ack(timeout: Word): boolean;
-const s_timeout = '/ XC Status Timeout ERR';
+const s_timeout = '/ XC ACK Timeout ERR';
 begin
   result:= true;
-  while ((SPI_xc_getstatus() and c_xsta_ack_by_receiver_mask) = 0) do begin
+  while ((SPI_xc_getstatus() and c_xsta_ack_mask) = 0) do begin
+    mdelay(1);
+    dec(timeout);
+    if timeout = 0 then begin
+      Serial1_sendstringCRLF(s_timeout);
+      result:= false;
+      break;
+    end;
+  end;
+  SPI_xc_setcmd(c_xcmd_done);
+end;
+
+function SPI_xc_wait_data_present(timeout: Word): boolean;
+// Warte auf Daten im FIFO
+const s_timeout = '/ XC Rx not present Timeout ERR';
+begin
+  result:= true;
+  while ((SPI_xc_getstatus() and c_xsta_rxbuf_data_present_mask) = 0) do begin
     mdelay(1);
     dec(timeout);
     if timeout = 0 then begin
@@ -517,102 +613,188 @@ begin
   end;
 end;
 
-function SPI_xc_wait_data(timeout: Word): boolean;
-const s_timeout = '/ XC Status Timeout ERR';
+// #############################################################################
+{$ENDIF}
+// #############################################################################
+
+function SPI_xc_wait_tx_empty(timeout: Word): boolean;
+{$IFNDEF BOOTLOADER}
+const s_timeout = '/ XC TX not Empty Timeout ERR';
+{$ENDIF}
 begin
   result:= true;
-  while ((SPI_xc_getstatus() and c_xsta_rxbuf_got_data_mask) = 0) do begin
+  while ((SPI_xc_getstatus() and c_xsta_txbuf_unread_mask) <> 0) do begin
     mdelay(1);
     dec(timeout);
     if timeout = 0 then begin
+{$IFNDEF BOOTLOADER}
       Serial1_sendstringCRLF(s_timeout);
+{$ENDIF}
       result:= false;
       break;
     end;
   end;
 end;
 
-// ################################################################################
-
+// #############################################################################
+{$IFNDEF BOOTLOADER}
+// #############################################################################
 
 procedure SPI_dump_buf(start_addr, len: Word);
 var count: Word;
-  hexstr: String[4];
 begin
   Serial1_sendstring('MFlag: 0x');
-  WordToHex(SPI_xc_header.mflag, hexstr);
-  Serial1_sendstring(hexstr);
+  WordToHex(SPI_xc_header.mflag, debug_str);
+  Serial1_sendstring(debug_str);
   Serial1_sendstring(', MsgLen: 0x');
-  WordToHex(SPI_xc_header.len, hexstr);
-  Serial1_sendstring(hexstr);
+  WordToHex(SPI_xc_header.len, debug_str);
+  Serial1_sendstring(debug_str);
   Serial1_sendstring(', ChkSum: 0x');
-  WordToHex(SPI_xc_header.chksum, hexstr);
-  Serial1_sendstring(hexstr);
+  WordToHex(SPI_xc_header.chksum, debug_str);
+  Serial1_sendstring(debug_str);
   start_addr:= (start_addr div 16) * 16;
   // liest len Bytes aus Exchange-RAM des FPGA und gibt sie im seriellen Monitor aus
   for count := start_addr to start_addr + len - 1 do begin
     if (count mod 16 = 0) then begin
       Serial1_CRLF;
-      WordToHex(count, hexstr);
-      Serial1_sendstring(hexstr);
+      WordToHex(count, debug_str);
+      Serial1_sendstring(debug_str);
       Serial1_sendstring(': ');
     end;
-    ByteToHex(BlockBuffer8[count], hexstr);
-    Serial1_sendstring(hexstr);
+    ByteToHex(BlockBuffer8[count], debug_str);
+    Serial1_sendstring(debug_str);
     Serial1_sendchar(#32);
   end;
   Serial1_CRLF;
 end;
 
-
-function SPI_xc_readram(): boolean;
+function SPI_xc_readfifo(): boolean;
 // schreibt bis zu 2KBytes in Exchange-RAM des FPGA, 
 // benötigt hierfür etwa 4 ms
 // liefert TRUE wenn erfolgreich
-const s_flag_err = '/ XC Flag ERR';
-var count: Word;
+const 
+  s_flag_err = '/ XC Flag ERR';
+  s_len_err = '/ XC Len ERR';
+  s_chksum_err1 = '/ XC ChkSum ERR, expc''d: $';
+  s_chksum_err2 = ', got: $';
+var count, checksum: Word;
 begin
+  result:= false;
   F_RS:= false;  // Register Select Pin
   SPI2_Read(c_xcmd_xchng_read); // Kommando für XCHGBUF, siehe FPGA-Design qspi_connect.vhd
-  result:= true;
   for count := 0 to 5 do
     SPI_xc_header_bytes[count]:= SPI2_Read(0); // Datenbyte, Write nicht benutzt
-  // Magic Flag und L�nge sind jetzt bekannt
+  // Magic Flag und Länge sind jetzt bekannt
   if (SPI_xc_header.mflag and $FF00) <> $5A00 then begin
     F_RS:= true;  // Register Select Pin
     Serial1_sendstringCRLF(s_flag_err);
-    result:= false;
+    SPI_xc_flush_rxbuf(); // ungültig, FIFO leeren
     exit;
   end;
-  if SPI_xc_header.len > 2042 then  // 4 Bytes f�r Flag und L�nge!
+  if SPI_xc_header.len > 2042 then  // 4 Bytes für Flag und Länge!
     SPI_xc_header.len:= 2042;
   for count := 0 to SPI_xc_header.len - 1 do
     BlockBuffer8[count]:= SPI2_Read(0); // Datenbyte, Write nicht benutzt
   F_RS:= true;  // Register Select Pin
-  SPI_xc_setcmd(c_xcmd_ack_by_receiver);
+  result:= true;
+  // Fehler: Buffer nicht leergelesen, Länge hat nicht gestimmt
+  if ((SPI_xc_getstatus() and c_xsta_rxbuf_data_present_mask) <> 0) then begin
+    Serial1_sendstringCRLF(s_len_err);
+    SPI_xc_flush_rxbuf(); // ungültig, FIFO leeren
+    result:= false;
+  end;
+  checksum:= 0;
+  for count := 0 to SPI_xc_header.len - 1 do
+    checksum:= checksum + BlockBuffer8[count];
+  if checksum <> SPI_xc_header.chksum then begin
+    // SPI_dump_buf(0, SPI_xc_header.len);
+    Serial1_sendstring(s_chksum_err1);
+    WordToHex(SPI_xc_header.chksum, debug_str);
+    Serial1_sendstring(debug_str);
+    Serial1_sendstring(s_chksum_err2);
+    WordToHex(checksum, debug_str);
+    Serial1_sendstringCRLF(debug_str);
+    SPI_xc_flush_rxbuf(); // ungültig, FIFO leeren
+    result:= false;
+  end;
 end;
 
-procedure SPI_xc_writeram(len: Word; msg_type: Word);
+procedure SPI_xc_writefifo(len: Word; msg_type: Word);
 // schreibt bis zu 2KBytes in Exchange-RAM des FPGA,
 // benötigt hierfür etwa 4 ms
+// Anzahl Nutzdaten-Bytes in len, msg_type im Header, Daten in BlockBuffer16
 var count: Word;
 begin
+  if (not SPI_xc_wait_tx_empty(100)) then
+    exit;
   if len > 2042 then  // 6 Bytes für Header
     len:= 2042;
   SPI_xc_header.mflag:= $5A00 or msg_type;
   SPI_xc_header.len:= len;
-  SPI_xc_header.chksum:= 0; // Checksumme optional, derzeit nicht benutzt
+  SPI_xc_header.chksum:= 0; // Checksumme
+  for count := 0 to SPI_xc_header.len - 1 do
+    SPI_xc_header.chksum:= SPI_xc_header.chksum + BlockBuffer8[count];
 
   F_RS:= false;  // Register Select Pin 
   SPI2_Read(c_xcmd_xchng_write); // Kommando für XCHGBUF, siehe FPGA-Design qspi_connect.vhd
   for count := 0 to 5 do
-    SPI2_Read(SPI_xc_header_bytes[count]); // Datenbyte, Write nicht benutzt
+    SPI2_Read(SPI_xc_header_bytes[count]); // Header senden, Lese-Ergebnis nicht benutzt
   for count := 0 to len - 1 do
-    SPI2_Read(BlockBuffer8[count]); // Datenbyte, Lese-Ergebnis nicht benutzt
+    SPI2_Read(BlockBuffer8[count]); // Datenbytes senden, Lese-Ergebnis nicht benutzt
   F_RS:= true;  // Register Select Pin
 end;
 
-// ################################################################################
+//procedure SPI_xc_fifotest();
+//// nur wenn FIFO-TEST-FPGA geladen ist!
+//var errors, count: Word;
+//begin
+//  errors:= 0;
+//  count:= 0;
+//  repeat
+//    for temp_w:= 0 to 2047 do
+//      BlockBuffer8[temp_w]:= lo(temp_w);
+//    SPI_xc_writefifo(2000, 10);
+//    memset(@BlockBuffer8, 0, 2048);
+//    mdelay(1);
+//    if not SPI_xc_readfifo() then
+//      inc(errors);
+//    inc(count);
+//    SPI_dump_buf(0, 32);
+//  until Serial1_rxstat;
+//  Serial1_sendstring('/ FIFO test in ');
+//  Serial1_sendWordVal(count);
+//  Serial1_sendstring(' loops completed with ');
+//  Serial1_sendWordVal(errors);
+//  Serial1_sendstringCRLF(' errors');
+//end;
+
+procedure SPI_xc_sendEditArray();
+begin
+  {$IFDEF DEBUG_SPI_XC}
+    Serial1_sendstringCRLF('/ XC Send EDIT_ARR');
+  {$ENDIF}
+  // Preset-Namen tempor�r umkopieren in unbenutzten Bereich (IncDec-Buttons)
+  memcpy(@edit_PresetNameStrTemp, @CurrentPresetName, 16);
+  edit_PresetNameStrTemp[15]:= 0;  // Namen ggf. terminieren
+  memcpy(@BlockBuffer8, @edit_array, 512); // 512 Bytes
+
+  SPI_xc_writefifo(512, c_xresp_edit_arr); // EditArray in FPGA-Exchange-RAM schreiben
+  SPI_xc_wait_ack(100); // Warte, bis ESP das editArray abgeholt hat
+  FillBlock(@edit_PresetNameStrTemp, 16, 0);
+end;
+
+
+procedure SPI_xc_sendExtendedArray();
+begin
+  {$IFDEF DEBUG_SPI_XC}
+    Serial1_sendstringCRLF('/ XC Send EXTD_ARR');
+  {$ENDIF}
+  memcpy(@BlockBuffer8, @eep_ExtendedBoardInits, 1536);  // 1536 Bytes
+  SPI_xc_writefifo(1536, c_xresp_extd_arr); // ExtdArray in FPGA-Exchange-RAM schreiben
+  SPI_xc_wait_ack(100); // Warte, bis ESP das extdArray abgeholt hat
+end;
+
+// #############################################################################
 //
 //    ########  #### ##    ##        ######  ##     ## ########  
 //    ##     ##  ##  ###   ##       ##    ## ###   ### ##     ## 
@@ -622,18 +804,42 @@ end;
 //    ##     ##  ##  ##   ###       ##    ## ##     ## ##     ## 
 //    ########  #### ##    ##        ######  ##     ## ########  
 //
-// ################################################################################
+// #############################################################################
 
 
-procedure SPI_xc_send_singlebinarycmd(param: Word; value: Word);
+procedure SPI_xc_send_binarycmd(param: Word; value: Word);
 begin
+  if not TFT_TWI_present then
+    exit;
   BlockBuffer16[0]:= param;  // Parameter-Nummer 1000..9999
   BlockBuffer16[1]:= value;  // Wert
-  SPI_xc_writeram(4, c_xmsg_binary_cmd);  // Anzahl der Datenbytes = 2 Worte = 4
+  SPI_xc_writefifo(4, c_xmsg_set_cmd);  // Anzahl der Datenbytes = 2 Worte = 4 Bytes
   SPI_xc_wait_ack(100); // Warte, bis ESP die Message abgeholt hat
+{$IFDEF DEBUG_SPI_XC}
+  Serial1_sendstring('/ XC Send Cmd: ');
+  Serial1_sendIntVal(param);
+  Serial1_sendchar('=');
+  Serial1_sendIntValCRLF(value);
+{$ENDIF}
 end;
 
-// ################################################################################
+procedure SPI_xc_send_cmd_processed();
+begin
+  if not TFT_TWI_present then
+    exit;
+  BlockBuffer16[0]:= 1;  // Parameter-Nummer 1000..9999
+  SPI_xc_writefifo(1, c_xmsg_cmd_processed);  // Anzahl der Datenbytes = 2 Worte = 4
+end;
+
+procedure SPI_xc_send_cmd_aborted();
+begin
+  if not TFT_TWI_present then
+    exit;
+  BlockBuffer16[0]:= 1;  // Parameter-Nummer 1000..9999
+  SPI_xc_writefifo(1, c_xmsg_cmd_aborted);  // Anzahl der Datenbytes = 2 Worte = 4
+end;
+
+// #############################################################################
 //
 //    ########  ##        #######   ######  ##    ##    ##     ##  ######  
 //    ##     ## ##       ##     ## ##    ## ##   ##      ##   ##  ##    ## 
@@ -643,34 +849,35 @@ end;
 //    ##     ## ##       ##     ## ##    ## ##   ##      ##   ##  ##    ## 
 //    ########  ########  #######   ######  ##    ##    ##     ##  ######  
 //
-// ################################################################################
-
+// #############################################################################
 
 procedure SPI_xc_requestEditArray;
 begin
+  if not TFT_TWI_present then
+    exit;
 {$IFDEF DEBUG_SPI_XC}
   Serial1_sendstringCRLF('/ XC Req EditArray');
 {$ENDIF}
-  SPI_xc_writeram(1, c_xreq_edit_arr);
+  SPI_xc_writefifo(1, c_xreq_edit_arr);
 end;
 
 procedure SPI_xc_requestExtdArray;
 // Fordere extendedArray von ESP32 an
 begin
+  if not TFT_TWI_present then
+    exit;
 {$IFDEF DEBUG_SPI_XC}
   Serial1_sendstringCRLF('/ XC Req ExtdArray');
 {$ENDIF}
-  SPI_xc_writeram(1, c_xreq_extd_arr);
+  SPI_xc_writefifo(1, c_xreq_extd_arr);
 end;
-
-// --------------------------------------------------------------------------------
-
 
 procedure SPI_dump_xchgbuf(start_addr, len: Word);
 var count: Word;
-  hexstr: String[4];
 begin
-  if len > 2042 then  // 4 Bytes f�r Flag und L�nge!
+  if not TFT_TWI_present then
+    exit;
+  if len > 2042 then  // 4 Bytes für Flag und Länge!
     len:= 2042;
   F_RS:= false;  // Register Select Pin
   delay_us(1);
@@ -681,61 +888,28 @@ begin
   SPI_dump_buf(start_addr, len);
 end;
 
-// --------------------------------------------------------------------------------
+// #############################################################################
+{$ENDIF}
+// #############################################################################
 
-procedure SPI_xc_interpret_data;
-// BRAM und Header wurden bereits gelesen und
-// Binary Parser Commands im Parser behandelt
-var
-  command: Word;
+procedure SPI_xc_flush_rxbuf();
+var count, loops: Word;
 begin
-  command:= SPI_xc_header.mflag and $00FF;
-  case command of
-  (c_xreq_edit_arr): 
-    begin
-      // EditArray angefordert
-      {$IFDEF DEBUG_SPI_XC}
-        Serial1_sendstringCRLF('/ XC EDIT_ARR requested');
-      {$ENDIF}
-      memcpy(@BlockBuffer8, @edit_array, 512); // 512 Bytes
-      SPI_xc_writeram(512, c_xmsg_edit_arr); // EditArray in FPGA-Exchange-RAM schreiben
-      SPI_xc_wait_ack(100); // Warte, bis ESP das editArray abgeholt hat
-    end;
-  (c_xreq_extd_arr):
-    begin
-      // ExtdArray angefordert
-      {$IFDEF DEBUG_SPI_XC}
-        Serial1_sendstringCRLF('/ XC EXTD_ARR requested');
-      {$ENDIF}
-      memcpy(@BlockBuffer8, @eep_ExtendedBoardInits, 1536);  // 1536 Bytes
-      SPI_xc_writeram(1536, c_xmsg_extd_arr); // ExtdArray in FPGA-Exchange-RAM schreiben
-      SPI_xc_wait_ack(100); // Warte, bis ESP das extdArray abgeholt hat
-    end;
-  (c_xmsg_edit_arr):
-    begin
-      // EditArray von ESP32 empfangen, in edit_array kopieren
-      {$IFDEF DEBUG_SPI_XC}
-        Serial1_sendstringCRLF('/ XC EDIT_ARR received');
-      {$ENDIF}
-      // memcpy(@edit_array, @BlockBuffer8, 512); // 512 Bytes
-      {$IFDEF DEBUG_SPI_XC}
-        SPI_dump_buf(0, 64);
-      {$ENDIF}
-    end;
-  (c_xmsg_extd_arr):
-    begin
-      // ExtdArray von ESP32 empfangen, in eep_ExtendedBoardInits kopieren
-      {$IFDEF DEBUG_SPI_XC}
-        Serial1_sendstringCRLF('/ XC EXTD_ARR received');
-      {$ENDIF}
-      // memcpy(@eep_ExtendedBoardInits, @BlockBuffer8, 1536);  // 1536 Bytes
-      {$IFDEF DEBUG_SPI_XC}
-        SPI_dump_buf(0, 64);
-      {$ENDIF}
-    end;
+  if not TFT_TWI_present then
+    exit;
+{$IFDEF DEBUG_SPI_XC}
+  Serial1_sendstringCRLF('/ XC Flush Rx Buf');
+{$ENDIF}
+  for loops := 0 to 15 do begin
+    F_RS:= false;  // Register Select Pin
+    SPI2_Read(c_xcmd_xchng_read); // Kommando für XCHGBUF, siehe FPGA-Design qspi_connect.vhd
+    for count := 0 to 127 do
+      SPI2_Read(0); // Datenbyte, Write nicht benutzt
+    F_RS:= true;  // Register Select Pin
+    if (SPI_xc_getstatus() and c_xsta_rxbuf_data_present_mask) = 0 then
+      break;  // Buffer leer, fertig
   end;
 end;
 
 
-{$ENDIF}    // NOT Bootloader
 end.

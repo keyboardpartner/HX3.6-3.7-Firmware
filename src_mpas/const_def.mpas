@@ -6,22 +6,27 @@ type
   TbootProcType = procedure(); // procedural type
   
   TBoardInfo = record
-    Valid: Boolean;       // True wenn initialisiert
-    FirmwareVersion: Real;
-    FPGAsernum: DWord;
-    FPGAversion: DWord;
-    LicenceOrgan: DWord;
-    LicenceExtd: DWord;
-    ScanVersion: Byte;
-    ScanRevision: Byte;
-    Dummy: Word;
-    FPGAloaded: Boolean;  // FPGA OK
-    LicenceOrganValid: Boolean;
-    LicenceExtValid: Boolean;
-    ScanValid: Boolean;
-    DSPversion: Word;
-    Username: String[15];
-    InitFlag: DWord;     // $AA554B50 = c_magic_flag_DW wenn initialisiert
+    Valid: Boolean;       // @0, True wenn initialisiert
+    FirmwareVersion: Real;  // @4
+    FPGAsernum: DWord;      // @8
+    FPGAversion: DWord;     // @12
+    LicenceOrgan: DWord;    // @16
+    LicenceExtd: DWord;     // @20
+    ScanVersion: Byte;      // @24
+    ScanRevision: Byte;     // @25
+    Dummy_1: Word;          // @26,
+    FPGAloaded: Boolean;    // @28, FPGA OK
+    LicenceOrganValid: Boolean; // @32
+    LicenceExtValid: Boolean;  // @36
+    ScanValid: Boolean;        // @40
+    DSPversion: Word;          // @44
+    Username: String[15];      // @46
+    InitFlag: DWord;     // @64, $AA554B50 = c_magic_flag_DW wenn initialisiert
+  end;
+
+  TcheckFlags = record
+    FPGAloaded: Boolean;    // @00, FPGA OK
+    FirmwareLoaded: Boolean; // @04
   end;
 
   TVoicesRecord = record   // L�nge 840
@@ -45,6 +50,9 @@ type
     FileDestBlock: Integer;   // -1 = invalid
   end;
 
+
+  t_err = Integer;
+
 const
 
 // #############################################################################
@@ -67,7 +75,7 @@ const
   c_midi_sysex_source: Word     = 32;  // �ber MIDI vom Editor gekommen
   c_control_event_source: Word  = 64;  // eigene Events durch Bedienelemente/Tabs
   c_menu_event_source: Word     = 128; // eigene Events durch MenuPanel
-  c_gui_event_source: Word      = 256; // eigene Events durch FT800
+  c_gui_event_source: Word      = 256; // eigene Events durch ESP32 Panel
 
   c_command_source_none   = 0; // Quelle des Parser-Kommandos noch nich bekannt
   c_command_source_ftdi   = 1; // Quelle des Parser-Kommandos ist FTDI-Kabel
@@ -212,10 +220,53 @@ const
   c_blcmd_failsafe_fw: Word   = $55A2;
   c_blcmd_failsafe_fpga: Word = $55A3;
   c_blcmd_sdload: Word        = $55A4;
-  c_blcmd_stopdfu: Word       = $55A5;  // Serielles Menu
+  // c_blcmd_stopdfu: Word       = $55A5;  // Serielles Menu
+  // c_blcmd_unpackFWbinary: Word= $55A6;  // mit Restart
+  // c_blcmd_unpackFPGAbinary: Word= $55A7; // mit Restart
   c_blcmd_menu: Word          = $55AA;  // LCD-Menu
-  c_blcmd_done: Word          = $55FF;  // von BL zurückgeliefert
+  c_blcmd_done: Word          = $55AF;  // von BL zurückgeliefert
   c_updatelist_magicflag      = $5AA5;
+
+  // Status von ESP32 an MCU Main Bootloader
+  TWI_BLMENU_STARTFDU     = 4;
+  TWI_BLMENU_RESTORE_FW   = 5;
+  TWI_BLMENU_RESTORE_FPGA = 6;
+  TWI_BLMENU_SDCARD_UPD   = 7;
+  TWI_BLMENU_EXIT         = 8;  // verlasse Bootloader
+  TWI_BLMENU_NONE         = 9;
+  TWI_BLMENU_BUSY    = 10;
+  TWI_BLMENU_BOOTING = 11;   // not ready
+  
+  // Befehle an ESP32
+  TWI_ESPCMD_DRAW_DFU  = $40;
+  TWI_ESPCMD_DRAW_FWRECOVER  = $41;
+  TWI_ESPCMD_DRAW_FPGARECOVER  = $42;
+  TWI_ESPCMD_DRAW_SDLOAD  = $43;
+  TWI_ESPCMD_DRAW_SDERR   = $44;
+  TWI_ESPCMD_DRAW_DFU_RCVD = $45;
+  TWI_ESPCMD_DRAW_WIFI_RCVD = $46;
+  TWI_ESPCMD_BACK_TO_MENU = $47;     // Back to menu after message was displayed
+
+  TWI_ESPCMD_DRAW_BLBOX   = $4C;    // mit String-Nachricht
+  TWI_ESPCMD_DRAW_UNPACK_NUM  = $4D;  // mit Zahl
+  TWI_ESPCMD_DRAW_UNPACK  = $4E; // generic msg for unpacking
+  TWI_ESPCMD_DRAW_DONE  = $4F;
+
+  TWI_ESPCMD_DRAW_INFOMSG = $50;
+  TWI_ESPCMD_DRAW_REQMSG  = $51;
+  TWI_ESPCMD_DRAW_ERRMSG  = $52;
+  
+  TWI_ESPCMD_GETSTATUS   = $53;
+  TWI_ESPCMD_GETBUTTONS  = $54;
+  TWI_ESPCMD_SETSTATUS   = $55;
+  TWI_ESPCMD_BLSTART     = $57;
+  TWI_ESPCMD_BLERR_FPGA  = $58;
+  TWI_ESPCMD_BLERR_FW    = $59;
+
+  TWI_ESPCMD_RELOAD      = $5B;  // Daten neu anfordern nach Neustart
+  TWI_ESPCMD_BOARDINFO   = $5C;
+  TWI_ESPCMD_BLEXIT      = $5E;
+  TWI_ESPCMD_RESET       = $5F;
 
   // DFUDL Block Offsets
   c_validflag_DW = 1023;                    // Positionen in DFUDL_DW
@@ -234,8 +285,6 @@ const
 
 // #############################################################################
 // String-Konstanten
-
-  s_prefix_str = '/ ';
 
   s_firmware_name = 'firmware.bin';
   s_fwbackup_name = 'fwbackup.bin';
@@ -270,6 +319,65 @@ const
   s_yellow = '"yellow"';
   s_gray = '"gray"';
   
+  s_err =  'ERROR: ';
+  s_info = 'INFO: ';
+  
+  s_tft_found = 'TFT/ESP32 WiFi found';
+  s_tft_status = 'TFT status: ';
+  s_blcmd = 'BootLoad Cmd: ';
+  s_lcd_found = 'LCD found';
+  s_sdcard_found = 'SD Card found';
+  s_invalid = ' invalid';
+  s_failed = ' FAILED';
+  s_sd_ok = 'OK';
+  
+  s_dfu = 'DFU ';
+  s_received = 'received';
+  s_active = 'active';
+  s_unpack = 'unpack';
+  s_done = 'done';
+  s_fwok   = 'FPGA/FW OK';
+
+  s_dfu_not_found = 'DFU File not found';
+  s_dfu_started = 'DFU start';
+  s_dfu_stopped = 'DFU/FPGA stopped';
+  s_mhz = ' MHz';
+
+  // Error-Nummer = Bitpositionen in error_flags wenn > 0
+  ce_noErr:        t_err = 0;
+  ce_noDFUDL :     t_err = 1;
+  ce_noChange:     t_err = 2;
+  ce_SDnotPresent: t_err = 3;  // ab hier auf Display
+  ce_fileNotFound: t_err = 4;
+  ce_wrongFormat:  t_err = 5;
+  ce_DFwriteErr:   t_err = 6;
+  ce_DFeraseErr:   t_err = 7;
+  ce_verifyErr:    t_err = 8;
+  ce_checksumErr:  t_err = 9;
+  ce_firmwareErr:  t_err = 10;
+  ce_fpgaErr:      t_err = 11;
+  ce_failsafeErr:  t_err = 12;
+  ce_undefinedErr: t_err = 13;  // immer der letzte Eintrag!
+
+  s_errorStrings: Array[0..13] of String[14] = (
+//  '--------------'
+    'Result OK     ',    // 0 ce_noErr
+    'No DFU list   ',    // 1 ce_noDFUDL
+    'Not changed   ',    // 2 ce_noChange
+    'SD Card failed',    // 3 ce_SDnotPresent
+    'File not found',    // 4 ce_fileNotFound
+    'Wrong format  ',    // 5 ce_wrongFormat
+    'DF write ERR  ',    // 6 ce_DFwriteErr
+    'DF erase ERR  ',    // 7 ce_DFeraseErr
+    'DF verify ERR ',    // 8 ce_verifyErr
+    'Checksum ERR  ',    // 9 ce_checksumErr
+    'MCU/FW invalid',    // 10 ce_firmwareErr
+    'FPGA Init ERR ',    // 11 ce_fpgaErr
+    'FAILSAFE inval',    // 12 ce_failsafeErr
+    'Shit happened '     // 13 ce_undefinedErr
+  );
+
+
 // #############################################################################
 // ###                     Dataflash Block-Belegung                          ###
 // #############################################################################
@@ -376,7 +484,8 @@ const
   c_CurrentOrganStructureVersion = 60;
   c_CurrentRotaryStructureVersion = 60;
 
-  s_Vers1Str        = '7.064';    // m�ssen 5 Zeichen sein!
+  c_firmwareversion = 7.067;
+  s_Vers1Str        = '7.067';    // m�ssen 5 Zeichen sein!
   s_DeviceStr  = 'HX3.7 TrueOrgan';   // 15 Bytes
   s_LCD1Str          = 'HX3 #' + s_Vers1Str;    // Kurzform von Vers1 f�r LCD
   s_SysExDeviceStr  = s_DeviceStr + ' #' + s_Vers1Str;    // +8 Bytes

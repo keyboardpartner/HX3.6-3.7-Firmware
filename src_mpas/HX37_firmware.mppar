@@ -6,7 +6,7 @@ Value=0
 [BUILD_TYPE]
 Value=0
 [ACTIVE_TAB]
-Value=spi_rw.mpas
+Value=HX3_firmware_main.mpas
 [USE_EEPROM]
 Value=0
 [USE_HEAP]
@@ -54,13 +54,13 @@ Count=0
 Count=0
 ActiveImageIndex=-1
 [OPENED_FILES]
-File0=HX3_firmware_main.mpas
-File1=dataflash.mpas
-File2=edit_defaults.mpas
-File3=const_def.mpas
-File4=parser.mpas
-File5=Serial1.mpas
-File6=spi_rw.mpas
+File0=spi_rw.mpas
+File1=parser.mpas
+File2=const_def.mpas
+File3=HX3_firmware_main.mpas
+File4=bootloader_120.mpas
+File5=lcd_twi.mpas
+File6=Serial1.mpas
 Count=7
 [EEPROM]
 Count=0
@@ -70,7 +70,7 @@ Count=0
 File0=ac_proc_idx.inc
 Count=1
 [SEARCH_PATH]
-Path0=C:\Users\Public\Documents\Mikroelektronika\mikroPascal PRO for ARM\Packages\FAT32 Library\Uses\
+Path0=C:\Mikroe\mikroPascal PRO for ARM\Packages\FAT32 Library\Uses\
 Count=1
 [PLDS]
 File0=allinone_defines_37.pld
@@ -104,8 +104,13 @@ Count=3
 [LIB_EXPANDED_NODES]
 0=mikroE Libraries
 1=System Libraries
+178=FFT
 500=SPI
-Count=4
+1056=Vectors
+1085=Additional Libraries
+1086=FAT32 Library
+1137=mikroBUS BDF API
+Count=9
 [PROGRAMMER_OPTIONS]
 Value=SWD
 [PROGRAMMER_TYPE]

@@ -337,6 +337,8 @@ const
   c_table_1 = c_table_0 + 256;
   c_table_1_start = c_table_1;
 
+  c_halfmoonSw = 256;
+  
   c_knobs = 260;   // 8 Bytes bis 267
   c_GatingKnob = 261;
   c_PercKnob = 262;
@@ -346,8 +348,6 @@ const
 
   c_OrganModel = 265; // #1265
   c_RotaryModel = 266; // #1266
-
-  c_HalfmoonSw = 267; // #1267
 
 // @12, #1268 ff. Voices und Presets
   c_voices = c_table_1 + 12;

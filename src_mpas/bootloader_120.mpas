@@ -1,0 +1,864 @@
+// #############################################################################
+//
+//       __ ________  _____  ____  ___   ___  ___
+//      / //_/ __/\ \/ / _ )/ __ \/ _ | / _ \/ _ \
+//     / ,< / _/   \  / _  / /_/ / __ |/ , _/ // /
+//    /_/|_/___/_  /_/____/\____/_/_|_/_/|_/____/
+//      / _ \/ _ | / _ \/_  __/ |/ / __/ _ \
+//     / ___/ __ |/ , _/ / / /    / _// , _/
+//    /_/  /_/ |_/_/|_| /_/ /_/|_/___/_/|_|
+//
+//  STM32F103RET6 bzw. GD32F303RET6 SD/DF Bootloader
+//     (c) KeyboardPartner UG & C. Meyer 05/2020
+//
+// #############################################################################
+
+// Lädt Firmware von SD-Karte (so vorhanden) oder aus SAM-QSPI 
+// und prüft auf Startbefehl
+
+// ACHTUNG: Bootloader darf nicht länger als $CFFF (53.247) sein, damit die
+// Firmware-Vektortabelle  ab $D000 nicht überschrieben wird!
+// Bootloader-Länge derzeit bic ca. $CE90
+
+// MCU Frequenz nicht höher als 72 MHz, sonst Fehler bei DFU-Read!
+
+// Nach Kompilierung der Firmware befindet sich deren Vektortabelle
+// im Binary immer auf $00000000 (Block 0), egal was bei ORG() vermerkt ist.
+// Gelesener Firmware-Block 0 aus DF wird daher im Bootloader
+// auf Adresse VEC_TABLE_START ($D000) geschrieben, der Bootloader setzt
+// Vektortabellen-Adresse SCB_VTOR des M3/M4 vor dem Einsprung in die
+// Firmware auf diesen Wert. Blocks 1 bis 12 (FIRMWARE_START_BLOCK-1)
+// enthalten nur Nullen und werden ignoriert, damit der Bootloader
+// nicht überschrieben wird.
+
+// #############################################################################
+// Nach Kompilierung darauf achten, dass StackPointer in NVIC-Tabelle
+// auf $2000EFFC steht (gleicher Wert wie Firmware)!
+// edit_array belegt $2000 F000 bis $2000 FFFF,
+// Stack beginnt 4 Bytes darunter
+// #############################################################################
+
+// Bootloader überprüft, ob in den ersten Bytes des Backup-Bereiches ein
+// BootloaderCommand = $55xx (BKUP-Word 0) und optional eine
+// Update-Maske (BKUP-Word 1, BootFlag-Bits) gesetzt sind.
+// welche Bestandteile er von wo updaten soll
+// BKUP-Word 0 = $55A0..$55AA wenn Bootloader von Firmware angefordert wurde
+
+// Bootloader liefert an Firmware erfolgte Aktionen zurück:
+// BKUP-Word 0 = $55FF (Updated), $5500 (nichts passiert) oder $5501 (Fehler)
+// BKUP-Word 1 = Error-Flags: $0s0p mit
+// s=1 SDcard, s=2 DFU, s=8 Failsafe und
+// p=1 FPGA, p=2 FW, p=4 DF
+// BKUP-Word 2 = Update-BitFlags LSW, siehe Excel-Tabelle DFU_FileList.xlsx
+// BKUP-Word 3 = Update-BitFlags MSW
+// BKUP-Word 4 = Unix-Timestamp LSW, Sendezeit/-Datum der Tabelle)
+// BKUP-Word 5 = Unix-Timestamp MSW
+
+//  c_blcmd_startdfu: Word      = $55A0;
+//  c_blcmd_unpackdfu: Word     = $55A1;
+//  c_blcmd_failsafe_fw: Word   = $55A2;
+//  c_blcmd_failsafe_fpga: Word = $55A3;
+//  c_blcmd_sdload: Word        = $55A4;
+//  c_blcmd_stopdfu: Word       = $55A5;
+//  c_blcmd_menu: Word          = $55AA;  // serielles/TFT/LCD-Menu
+//  c_blcmd_done: Word          = $55FF;  // von BL zurückgeliefert
+
+// Version #1.04: DFU auch ohne Display möglich, wenn FW nicht gefunden
+// Version #1.06: Hält nach Update an und blinkt, wenn kein Display vorhanden
+// Version #1.08: Version für HX3.6 und HX3.7
+// Version #1.09: Serial Menu bei DFU hinzugefügt
+
+program bootloader;
+
+uses dataflash, spi_rw, intflash, sd_card, const_def, var_def, bkp_reg,
+  serial1, twi_systimer, lcd_twi, edit_vals;
+
+type
+  TmainProcType = procedure(); // procedural type
+
+const
+  // "<" Cursor filled (white)
+  cg_cwht: t_LCD_cgarr = ($02, $06, $0E, $1E, $0E, $06, $02, $00);
+  cg_invU: t_LCD_cgarr = ($1F, $15, $15, $15, $15, $11, $1F, $00);
+  cg_invB: t_LCD_cgarr = ($1F, $13, $15, $13, $15, $13, $1F, $00);
+  cg_invL: t_LCD_cgarr = ($1F, $17, $17, $17, $17, $11, $1F, $00);
+  cg_prgs: t_LCD_cgarr = ($00, $00, $00, $04, $0A, $04, $00, $00); // "*"
+
+  s_startfw =  'Start FW at $';
+  s_remove_card =  'Remove SD Card';
+
+{$IFDEF GD303_MCU}
+  dev_str = 'GD32F303RET6 MCU ';
+{$ELSE}
+  dev_str = 'STM32F103RET6 MCU ';
+{$ENDIF}
+
+  //             '----------------'
+  s_bl_str0  = 'KBP HX3.7 ';
+  s_bl_str1  = 'BootLoader #1.21';
+  
+  s_invalid_inp = 'Invalid key!';
+  s_twi_timeout = 'TWI timeout';
+  s_wait_menu = 'Wait for menu...';
+
+  // Update-Menu-Optionen:
+  lcd_MenuItems1: Array[0..5] of String[13] = (
+  //  '--------------'
+      'DFU update   ',     // 0 Full Update from SD Card
+      'FW recover   ',    // 1
+      'FPGA recover ',  // 2
+      'File update  ',   // 3 Full Update from SD Card
+      'Exit update, ',  // 4 Exit Bootloader
+      'Unpack DFU   '      // 5 DFUDL Update from DFU, nur Anzeige
+    );
+
+  lcd_MenuItems2: Array[0..5] of String[13] = (
+  //  '--------------'
+      '             ',  // 0 Start DFU Upload .....
+      'from FAILSAFE',  // 1 FPGA Failsafe recovery
+      'from FAILSAFE',  // 2 Firmware Failsafe recovery
+      'from SD Card ',  // 3 Full Update from SD Card
+      'start HX3    ',  // 4 Exit Bootloader
+      'from upload  '   // 6 Unpack Update from DFU, nur Anzeige
+     );
+    
+  c_menu_dfu_active = 0;
+  c_menu_fw_failsafe = 1;
+  c_menu_fpga_failsafe = 2;
+  c_menu_sdupd = 3;
+  c_menu_exit = 4;
+  c_menu_unpackdfu = 5;
+
+  icer_base: DWord = $E000E180;
+  icpr_base: DWord = $E000E280;
+
+var
+  idx, status_timeout: Word;
+  main_proc: ^TmainProcType;
+  a_str: String[15];
+  int_save: Dword;
+  aBool: Boolean;
+
+  // DF_UpdatedParts: Bit 0 = Dataflash, Bit 1 = Dataflash inkl. FPGA, Bit 2 = FW
+  // entspricht oberstes Nibble in DFUDL-Eintrag
+  
+  // $55AA von FW, zurück mit $55FF (Updated), $5500 (nichts passiert) oder $5501 (Fehler)
+  BootloaderCommand: Word;
+
+  BtnTemp: Byte;
+  LCDmenuItem: Integer;
+  EncoderDelta : Integer;
+  EncoderChanged: Boolean;
+  EncoderDiff: Integer;
+
+  DFUdotsTimer, DFUdotsCounter: Word;
+
+  BootloaderUsed, PromptRequest, StartMenu, SerialWait,
+  DFUactive, ExitMenu: Boolean;
+  
+  MPU_CTRL: dword; absolute 0xE000ED94; volatile; sfr;
+
+// #############################################################################
+
+procedure ListSerialCommands;
+const
+  s_directory = '5: SD directory';
+  s_erase_dfudl = '6: Erase DFU list';
+begin
+  Serial1_DivLine;
+  for idx:= 0 to 4 do begin // Serielle Menü-Optionen anbieten
+    Serial1_sendCommentPrefix;
+    Serial1_sendIntVal(idx);
+    Serial1_sendchar(':');
+    Serial1_sendchar(#32);
+    Serial1_sendString(lcd_MenuItems1[idx]);
+    Serial1_sendStringCRLF(lcd_MenuItems2[idx]);
+  end;
+  Serial1_sendCommentPrefix;
+  Serial1_sendStringCRLF(s_directory);
+  Serial1_sendCommentPrefix;
+  Serial1_sendStringCRLF(s_erase_dfudl);
+  Serial1_DivLine;
+end;
+
+function SerialWaitforKey(timeout: Word): Byte;
+// warte <timeout> Sekunden auf Tastendruck, liefert TRUE wenn Taste gedrückt
+begin
+  idx:= 0;
+  timeout:= timeout * 100;
+  Serial1_sendCommentPrefix;
+  repeat
+    mdelay(10);
+    inc(idx);
+    if idx mod 25 = 0 then begin
+      SysLEDflash(10);
+      Serial1_sendchar('.'); // Prompt
+    end;
+  until Serial1_rxstat or (idx > timeout);
+  Serial1_CRLF;
+  result:= Serial1_rxstat;
+end;
+
+// #############################################################################
+
+procedure DisplayLCDitem(menu_item: Integer);
+begin
+  if LCD_TWI_present then begin
+    LCD_TWI_Clr;
+    LCD_TWI_WriteStr(lcd_MenuItems1[menu_item]);
+    LCD_TWI_ClrEOL;
+    LCD_TWI_XY(15, 0);
+    LCD_TWI_WriteChar(#7);
+    LCD_TWI_XY(0, 1);
+    LCD_TWI_WriteStr(lcd_MenuItems2[menu_item]);
+    LCD_TWI_ClrEOL;
+    LCD_TWI_XY( 14, 1);
+    LCD_TWI_WriteChar(5);
+    LCD_TWI_WriteChar(6);
+  end;
+end;
+
+// #############################################################################
+
+function CheckDFUdone: Boolean;
+// liefert TRUE, wenn soeben geendet
+var status_dword: DWord;
+  is_running: Boolean;
+begin
+  result:= false;
+  status_dword:= SPI_fpga_xfer_32(1, 0, false);
+  if status_dword = $FFFFFFFF then begin
+    DFUactive:= false;
+    exit;
+  end;
+  is_running:= (status_dword and 1) = 1;
+  if DFUactive and (not is_running) then begin
+    Serial1_CRLF;
+    Serial1_sendComment(s_dfu);
+    Serial1_sendstringCRLF(s_received);
+    TFT_TWI_CmdToESP(TWI_ESPCMD_DRAW_DFU_RCVD);
+    if LCD_TWI_present then begin
+      LCD_TWI_XY(0, 0);
+      LCD_TWI_WriteStr(lcd_MenuItems1[c_menu_dfu_active]);
+      LCD_TWI_XY(0, 1);
+      LCD_TWI_WriteStr(s_dfu);
+      LCD_TWI_WriteStr(s_received);
+      LCD_TWI_ClrEOL;
+    end;
+    SysLEDflash(2000);
+    mdelay(1500);    // DSP-DFU braucht etwas Zeit zum Beenden!
+    result:= true;   // soeben beendet
+  end;
+  DFUactive:= is_running;
+  
+  if LCD_TWI_present and DFUactive and (LCDmenuItem = c_menu_dfu_active) then begin
+    // "DFU active" animation
+    inc(DFUdotsTimer);
+    if DFUdotsTimer >= 5 then begin
+      DFUdotsTimer:= 0;
+      LCD_TWI_XY(0, 1);
+      if DFUdotsCounter < 10 then
+        for idx:= 0 to DFUdotsCounter do
+          LCD_TWI_WriteChar(#3)
+      else
+        for idx:= 0 to DFUdotsCounter - 10 do
+          LCD_TWI_WriteChar(' ');
+      inc(DFUdotsCounter);
+      if DFUdotsCounter > 19 then
+        DFUdotsCounter:= 0;
+    end;
+  end;
+end;
+
+// #############################################################################
+
+procedure RestartFPGA;
+begin
+  SPI_InitFPGA(true);  // FPGA neu laden
+  DF_Start_DSP(true);  // to DFU mode
+  if not CheckFlags.FPGAloaded then
+    ErrorFlags:= ErrorFlags or (1 shl ce_fpgaErr);
+  DFUactive:= true; //  damit nicht erneut geladen wird
+  SPI_CheckFPGA(true); // sperrt ggf. FPGA wenn fail
+end;
+
+// #############################################################################
+
+procedure CheckCorruptedMessage;
+var is_corrupted: Boolean;
+begin
+  is_corrupted:= false;
+  if (not CheckFlags.FPGAloaded) then begin
+    ErrorFlags:= ErrorFlags or (1 shl ce_fpgaErr);
+    IFL_ErrorMessage;
+    is_corrupted:= true;
+  end;
+  if (not CheckFlags.FirmwareLoaded) then begin
+    ErrorFlags:= ErrorFlags or (1 shl ce_firmwareErr);
+    IFL_ErrorMessage;
+    is_corrupted:= true;
+  end;
+  if is_corrupted then begin
+    DisplayLCDitem(LCDmenuItem);
+    BootloaderCommand:= c_blcmd_menu;
+    ExitMenu:= false;
+  end else begin
+    Serial1_sendCommentCRLF(s_fwok);
+    TFT_TWI_CmdToESP(TWI_ESPCMD_DRAW_DONE);
+  end;
+end;
+
+procedure CheckAllDone;  // Abschlie�ender Check
+begin
+  SPI_CheckFPGA(false);
+  SPI_CheckFirmware(false);
+  CheckCorruptedMessage;
+end;
+
+// #############################################################################
+
+procedure HandleBootloaderRequest(command: Word);
+// Gesetzte Boot-Flag-Bits auswerten
+// Bootloader wurde von FW oder Menu mitgeteilt,
+// welche Bestandteile er updaten soll
+begin
+  ErrorFlags:= 0;               // Bit 0 = ce_noErr
+  PromptRequest:= true;
+  LEDactivity:= true;
+  case command of
+  
+  // ----------------------------- SD CARD -------------------------------------
+  (c_blcmd_sdload):
+    begin
+      if SD_Init then begin
+        TFT_TWI_CmdToESP(TWI_ESPCMD_DRAW_SDLOAD);
+        DisplayLCDitem(c_menu_sdupd);
+        // W�hrend Ladevorgang FPGA sperren, damit korrumpiertes nicht st�rt
+        SPI_ShutDownFPGA; // sets CheckFlags.FPGAloaded:= false;
+        // Update von SD-Karte
+        SD_LoadDFUimage(s_dfu_name);
+        // Falls kein DFU-File gefunden, einzelne Dateien versuchen
+        if ErrorFlags > 0 then begin
+          Serial1_sendCommentCRLF(s_dfu_not_found);
+          SD_fileToIntFlash(s_firmware_name, 0);
+          for idx:= 0 to c_max_loadableFiles do
+            SD_fileToDF(c_LoadableFileTypes[idx].FileName,
+                        c_LoadableFileTypes[idx].FileDestBlock);
+          SD_LoadAndFlashStandardCCsets;
+          SD_LoadAndFlashCustomCCsets;
+          SD_LoadAndFlashWavesets;
+          SD_LoadAndFlashTaperings;
+          // Backup-Dateien von SD versuchen
+          for idx:= 0 to c_max_loadableBackupFiles do
+            SD_fileToDF(c_LoadableBackupFileTypes[idx].FileName,
+                        c_LoadableBackupFileTypes[idx].FileDestBlock);
+        end;
+        if IFL_ErrorMessage then
+          DisplayLCDitem(LCDmenuItem);
+      end else begin
+        ErrorFlags:= (1 shl ce_SDnotPresent);
+        IFL_ErrorMessage;
+        DisplayLCDitem(LCDmenuItem);
+      end;
+      exit;
+    end;
+  
+  // ---------------------------- SAM COPY -------------------------------------
+  (c_blcmd_startdfu):
+    begin
+      TFT_TWI_CmdToESP(TWI_ESPCMD_DRAW_DFU);
+      DF_Start_DSP(true);
+      Serial1_sendCommentCRLF(s_dfu_started);
+      exit;
+    end;
+
+  (c_blcmd_unpackdfu):
+    begin
+      TFT_TWI_CmdToESP(TWI_ESPCMD_DRAW_UNPACK);
+      // Update aus SAM-QSPI-Flash
+      DisplayLCDitem(c_menu_unpackdfu);
+      // Blocks anhand DFUDL kopieren, auch Firmware
+      DF_CopyUpdateFromQSPI(true); // startet nach Abschluss DSP neu
+      if not SPI_CheckFPGA(false) then
+        ErrorFlags:= ErrorFlags or (1 shl ce_fpgaErr);
+      if not SPI_CheckFirmware(false) then
+        ErrorFlags:= ErrorFlags or (1 shl ce_firmwareErr);
+      if (ErrorFlags and (1 shl ce_noDFUDL) = 0) then
+        RestartFPGA; // falls FPGA geladen wurde
+      if IFL_ErrorMessage then
+        DisplayLCDitem(LCDmenuItem);
+    end;
+  
+  // ----------------------------- FAILSAFE ------------------------------------
+  (c_blcmd_failsafe_fpga):
+    begin
+      // W�hrend Ladevorgang FPGA sperren, damit korrumpiertes nicht st�rt
+      TFT_TWI_CmdToESP(TWI_ESPCMD_DRAW_FPGARECOVER);
+      SPI_ShutDownFPGA;
+      DisplayLCDitem(c_menu_fpga_failsafe);
+      Serial1_sendComment(lcd_MenuItems1[c_menu_fpga_failsafe]);
+      // ins DF geladenes Failsafe-FPGA-Image zur�ckkopieren
+      // ermittelt CheckFlags.FPGAloaded, l�dt Scantreiber MIDI:
+      DF_CopyFPGAfromFailsafe;
+      Serial1_CRLF;
+      Serial1_CRLF;
+      if IFL_ErrorMessage then
+        DisplayLCDitem(LCDmenuItem);
+      RestartFPGA;
+    end;
+  
+  (c_blcmd_failsafe_fw):
+    begin
+      TFT_TWI_CmdToESP(TWI_ESPCMD_DRAW_FWRECOVER);
+      SPI_ShutDownFPGA;
+      DisplayLCDitem(c_menu_fw_failsafe);
+      Serial1_sendComment(lcd_MenuItems1[c_menu_fw_failsafe]);
+      // ins DF geladenes Firmware-Image in IntFlash übertragen
+      // ignoriert erste 64 KByte, ins ST-RAM ab $01 0000
+      DF_CopyFirmwareFromFailsafe;
+      Serial1_CRLF;
+      if IFL_ErrorMessage then
+        DisplayLCDitem(LCDmenuItem);
+      RestartFPGA;
+    end;
+  end;
+  CheckAllDone;
+end;
+
+// #############################################################################
+//
+//    ##     ## ######## ##    ## ##     ## 
+//    ###   ### ##       ###   ## ##     ## 
+//    #### #### ##       ####  ## ##     ## 
+//    ## ### ## ######   ## ## ## ##     ## 
+//    ##     ## ##       ##  #### ##     ## 
+//    ##     ## ##       ##   ### ##     ## 
+//    ##     ## ######## ##    ##  #######  
+//
+// #############################################################################
+// Update-Menu-Optionen:
+// 0 = Full Update from SD Card
+// 1 = FPGA Failsafe recovery
+// 2 = Firmware Failsafe recovery
+// 3 = Exit Bootloader
+// 4 = Start DFU Upload (nur Anzeige)
+// 5 = Unpack Update from DFU (nur Anzeige)
+// #############################################################################
+
+function GetEncoderKnobDelta(var delta: Integer; val_max: Integer): Boolean;
+// liefert TRUE wenn bet�tigt, neuen Wert in delta
+begin
+  // mit Beschleuningung f�r Drawbar/Poti-Werte
+  delta:= IRQ_Incr_delta;
+  IRQ_Incr_delta:= 0;
+  result:= (delta <> 0);
+end;
+
+// -----------------------------------------------------------------------------
+
+procedure SerialDispatchKey(key: Byte);
+const
+ key_to_blcmd: Array[0..5] of Word = (
+   c_blcmd_startdfu, c_blcmd_failsafe_fw, c_blcmd_failsafe_fpga, c_blcmd_sdload);
+begin
+  Serial1_CRLF;
+  key:= key - 48;
+  if key <= 3 then
+    HandleBootloaderRequest(key_to_blcmd[key])
+  else if key = 4 then
+    ExitMenu:= true // 4
+  else if key = 5 then begin // 5
+    if SD_Init then
+      SD_DirSerial
+    else begin
+      ErrorFlags:= (1 shl ce_SDnotPresent);
+      IFL_ErrorMessage;
+    end;
+  end else if key = 6 then begin
+    // erase old DFUDL sector
+    RestartFPGA;
+    DF_ena_QSPI;  // SAM in Reset halten, QSPI-Verbindung freischalten
+    DF_QSPI_EraseDFUDLsector();
+    DF_Start_DSP(false); // false = to Bootloader
+  end else begin
+    Serial1_sendCommentCRLF(s_invalid_inp);
+    ListSerialCommands;
+  end;
+  PromptRequest:= true;
+end;
+
+procedure tft_send_current_status(busy: Boolean);
+begin
+  TFT_TWI_SendStatus(true, busy, SD_present);
+  status_timeout:= 0;
+end;
+
+function IsBootloadRestoreCommand(): Boolean;
+begin
+  result:= (BootloaderCommand >= c_blcmd_failsafe_fw)
+           and  (BootloaderCommand <= c_blcmd_sdload);
+end;
+
+// #############################################################################
+//
+//    ##     ##    ###    #### ##    ## 
+//    ###   ###   ## ##    ##  ###   ## 
+//    #### ####  ##   ##   ##  ####  ## 
+//    ## ### ## ##     ##  ##  ## ## ## 
+//    ##     ## #########  ##  ##  #### 
+//    ##     ## ##     ##  ##  ##   ### 
+//    ##     ## ##     ## #### ##    ## 
+//
+// #############################################################################
+
+begin
+  // nach System Reset
+  // Einsprungpunkt des Bootloaders, Reset-Vektor in NVIC-Tabelle $00000004:
+  // Sorgt daf�r, dass nichts vor Adresse BOOTLOADER_START platziert wird:
+  OrgAll(BOOTLOADER_START);
+  PortInit;
+  TWI_Init; // sets TWI to idle so ESP sees idle bus on boot
+  SAM_NRST:= false;    // SAM-MCU Reset
+
+  SysTimerInit;
+  Serial1_Init();
+  // VT100 Commands:
+  // https://gist.github.com/delameter/b9772a0bf19032f977b985091f0eb5c1
+  Serial1_sendstring(#27 + '[2J' + #27 + '[H');  // VT100 ClrScreen, Home
+  Serial1_DivLine;
+  Serial1_sendComment(s_bl_str0);
+  Serial1_sendStringCRLF(s_bl_str1);
+  Serial1_sendComment(dev_str);
+  Serial1_sendIntVal(Clock_MHz());
+  Serial1_sendstringCRLF(s_mhz);
+  Serial1_DivLine;
+  SD_Init;  // SD-SPI, SD vorhanden?
+  SysTimerInit; // initialisiert auch LED-Ports
+  mdelay(1000); // let ESP32 boot and check TWI
+  LCD_TWI_Init;
+  TFT_TWI_Init;
+  TWI_Init; // make sure TWI is idle
+  QFL_NRST:= true;    // SAM-Flash Reset aufheben
+
+  bkp_init;
+  BootloaderCommand:= bkp_read(0);
+  for idx:= 0 to 5 do
+    bkp_write(idx, $0000);
+  bkp_shutdown();
+
+  ExitMenu:= false;
+  BootloaderUsed:= false;
+  ErrorFlags:= 0;
+  Serial1_sendComment(s_blcmd);
+  Serial1_sendWordHex(BootloaderCommand);
+  Serial1_CRLF;
+  
+  StartMenu:= (BootloaderCommand = c_blcmd_menu);
+  
+  SerialWait:= not (LCD_TWI_present or TFT_TWI_present);
+  if (BootloaderCommand = c_blcmd_unpackdfu)
+  or (BootloaderCommand = c_blcmd_menu) then
+    SerialWait:= false;
+
+  if LCD_TWI_present then begin
+    // use old LCD, init chars
+    LCD_TWI_XY(0, 0);
+    LCD_TWI_WriteStr(s_bl_str0);
+    LCD_TWI_ClrEOL;
+    LCD_TWI_XY(0, 1);
+    LCD_TWI_WriteStr(s_bl_str1);
+    LCD_TWI_NoCursor;
+    LCD_TWI_WriteCG(3, cg_prgs);   // Progress
+    LCD_TWI_WriteCG(4, cg_invU);
+    LCD_TWI_WriteCG(5, cg_invB);
+    LCD_TWI_WriteCG(6, cg_invL);
+    LCD_TWI_WriteCG(7, cg_cwht);   // "<" Cursor filled (white)     cg_invU
+    BtnTemp:= LCD_TWI_GetButtons;  // Encoder beim Start gedr�ckt?
+    while LCD_TWI_GetButtons <> 0 do
+      mdelay(10);
+    if (BtnTemp <> 0) then
+      StartMenu:= true;
+    LCDmenuItem:= c_menu_dfu_active;
+  end;
+
+  if SD_present then begin
+    if (BootloaderCommand <> c_blcmd_sdload) then
+      StartMenu:= true;
+    Serial1_sendCommentCRLF(s_sdcard_found);
+    LCDmenuItem:= c_menu_sdupd;
+  end else if SerialWait then
+    if SerialWaitforKey(3) then begin
+      StartMenu:= true;
+      Serial1_RcvChar;
+    end;
+  
+  if TFT_TWI_present then begin
+    // wait for ESP32 menu ready
+    Serial1_sendCommentCRLF(s_wait_menu);
+    TFT_TWI_WaitForMenu(TWI_BLMENU_STARTFDU, TWI_BLMENU_NONE);  // setzt tft_status im ESP32
+//      BootloaderCommand:= c_blcmd_menu;   // ist bereits im Bootloader-Men�
+    TFT_TWI_WaitBtnRelease;
+    if (tft_status.menuidx <> TWI_BLMENU_NONE) then
+      StartMenu:= true;
+  end;
+
+  tft_send_current_status(false);
+
+  if StartMenu or IsBootloadRestoreCommand then begin
+    DisplayLCDitem(LCDmenuItem);
+    if TFT_TWI_present then begin
+      tft_status:= TFT_TWI_GetStableStatus;
+      if (tft_status.menuidx = TWI_BLMENU_NONE) then begin
+        TFT_TWI_CmdToESP(TWI_ESPCMD_BLSTART);
+        tft_send_current_status(true);
+        mdelay(1000);
+        TFT_TWI_WaitForMenu(TWI_BLMENU_STARTFDU, TWI_BLMENU_EXIT);  // setzt tft_status
+        tft_send_current_status(false);
+        Serial1_CRLF;
+      end;
+    end;
+    RestartFPGA;
+    SPI_CheckFirmware(true); // mit Meldungen
+    CheckCorruptedMessage;
+    DFUactive:= false;
+    BootloaderUsed:= true;
+    HandleBootloaderRequest(c_blcmd_startdfu);
+  end;
+  
+  if StartMenu then begin
+    // wird auch nach Tastendruck seriell 
+    // oder bei gedr�cktem Encoder-Button ausgef�hrt
+    ExitMenu:= false;
+    ListSerialCommands;
+    PromptRequest:= true;
+    repeat
+      if TWI_timeout then
+        TWI_Init; // keep TWI idle on error
+      
+      // ------------------- Serial Menu Handling ------------------------------
+      if Serial1_rxstat then
+        SerialDispatchKey(Serial1_RcvChar);
+        
+      // ------------------- LCD Menu Handling ---------------------------------
+      if LCD_TWI_present then begin
+        EncoderChanged:= GetEncoderKnobDelta(EncoderDelta, 8);
+        BtnTemp:= LCD_TWI_GetButtons;
+        if EncoderChanged then begin
+          DFUdotsCounter:= 0;
+          DFUdotsTimer:= 0;
+          // menu_item_old:= DisplayLCDitem;
+          LCDmenuItem:= LCDmenuItem + EncoderDelta;
+          if LCDmenuItem > c_menu_exit then
+            LCDmenuItem:= c_menu_exit;
+          if LCDmenuItem < 0 then
+            LCDmenuItem:= 0;
+          if (not SD_present) and (LCDmenuItem = c_menu_sdupd) then
+            LCDmenuItem:= LCDmenuItem + EncoderDelta; // skip SD card menu
+          DisplayLCDitem(LCDmenuItem);
+        end;
+        if BtnTemp = 1 then begin
+          Serial1_CRLF;
+          case LCDmenuItem of
+          c_menu_sdupd: // full SD card update über DFU-Datei
+            HandleBootloaderRequest(c_blcmd_sdload);
+          c_menu_fpga_failsafe: // FPGA Failsafe recovery
+            HandleBootloaderRequest(c_blcmd_failsafe_fpga);
+          c_menu_fw_failsafe: // Firmware Failsafe recovery
+            HandleBootloaderRequest(c_blcmd_failsafe_fw);
+          c_menu_exit:   // Ende, weiter mit Main App
+            begin
+              CheckCorruptedMessage;
+              ExitMenu:= true;
+            end;
+          end;
+          DisplayLCDitem(LCDmenuItem);
+          while LCD_TWI_GetButtons <> 0 do
+            mdelay(10);
+        end;
+      end;
+      
+      // ------------------ TFT Menu Handling ----------------------------------
+      if TFT_TWI_present then begin
+        tft_status:= TFT_TWI_GetStableStatus;
+        if (tft_status.buttons = 1) then begin
+          // Enter button pressed
+          Serial1_CRLF;
+          tft_send_current_status(true);
+          if tft_status.menuidx > TWI_BLMENU_STARTFDU then
+            LCDmenuItem:= tft_status.menuidx - TWI_BLMENU_STARTFDU;
+          case tft_status.menuidx of
+          (TWI_BLMENU_STARTFDU):
+              HandleBootloaderRequest(c_blcmd_startdfu);
+          (TWI_BLMENU_RESTORE_FW):
+              HandleBootloaderRequest(c_blcmd_failsafe_fw);
+          (TWI_BLMENU_RESTORE_FPGA):
+              HandleBootloaderRequest(c_blcmd_failsafe_fpga);
+          (TWI_BLMENU_SDCARD_UPD):
+              HandleBootloaderRequest(c_blcmd_sdload);
+          (TWI_BLMENU_EXIT):
+            begin
+              TFT_TWI_CmdToESP(TWI_ESPCMD_DRAW_DONE);
+              CheckCorruptedMessage;
+              ExitMenu:= true;
+            end;
+          end;
+          TFT_TWI_WaitBtnRelease;
+          tft_send_current_status(false); // setzt status_timeout auf 0
+        end;
+        inc(status_timeout);
+        if status_timeout > 15 then
+           tft_send_current_status(false); // setzt status_timeout auf 0
+      end;
+      
+      // -----------------------------------------------------------------------
+      if CheckDFUdone then begin // DFU wurde soeben beendet
+        tft_send_current_status(true);
+        HandleBootloaderRequest(c_blcmd_unpackdfu);
+        tft_send_current_status(false);
+        PromptRequest:= true;
+      end;
+      if PromptRequest then begin
+        Serial1_BLprompt;
+        PromptRequest:= false;
+      end;
+      mdelay(20);
+    until (ExitMenu);
+    BootloaderCommand:= 0;
+  end else if (BootloaderCommand = c_blcmd_unpackdfu) then begin
+    // Request from main application: DFU, FPGA or Firmware received by WIFI
+    tft_send_current_status(true);
+    Serial1_CRLF;
+    RestartFPGA;
+    SPI_CheckFirmware(true); // mit Meldungen
+    CheckCorruptedMessage;
+    DFUactive:= false;
+    HandleBootloaderRequest(c_blcmd_unpackdfu);
+    tft_send_current_status(false);
+    BootloaderUsed:= true;
+  end else if (BootloaderCommand <> 0) then begin
+    tft_send_current_status(true);
+    Serial1_CRLF;
+    HandleBootloaderRequest(BootloaderCommand);
+    tft_send_current_status(false);
+//    RestartFPGA;
+//    SPI_CheckFirmware(true); // mit Meldungen
+//    CheckCorruptedMessage;
+    BootloaderUsed:= true;
+  end;
+
+  if BootloaderUsed then begin
+    Serial1_CRLF;
+    DF_Stop_DSP();   // SAM-MCU Reset, wird erst in MCU-FW zurückgenommen
+    bkp_init;
+    bkp_write(0, c_blcmd_done);   // done Sema für Firmware
+    bkp_write(1, ErrorFlags);
+    // Flags tatsächlich beschriebene Teile
+    bkp_write(2, Word(UpdatedPartsCount));
+    bkp_write(3, 0);
+    bkp_write(4, 0);
+    bkp_write(5, 0);
+    bkp_shutdown();
+    if SD_present then begin
+      // kein Menü, LED blinken, manueller Neustart, auf Entnahme der SD-Karte warten
+      Serial1_sendCommentCRLF(s_remove_card);
+      if TFT_TWI_present then begin
+        TFT_TWI_WriteMsgStr(s_remove_card, 0, TWI_ESPCMD_DRAW_INFOMSG);
+        mdelay(2500);
+      end else if (LCD_TWI_present) then begin
+        LCD_TWI_Clr;
+        LCD_TWI_WriteStr(s_remove_card);
+        mdelay(2500);
+      end else
+        repeat
+          SysLEDflash(500);
+          mdelay(1000);
+          SD_Init;
+        until not SD_present;
+    end;
+    mdelay(1000);
+    if not CheckFlags.FPGAloaded then
+      SystemReset;  // nicht geklappt, nochmal von vorn
+  end;
+  
+  if TFT_TWI_present then begin
+    // wait for ESP32 menu ready
+    if BootloaderUsed then
+      TFT_TWI_CmdToESP(TWI_ESPCMD_BLEXIT)
+    else
+      TFT_TWI_CmdToESP(TWI_ESPCMD_BACK_TO_MENU);
+    TFT_TWI_SendStatus(false, false, SD_present);
+    TFT_TWI_WaitForMenu(TWI_BLMENU_NONE, TWI_BLMENU_NONE);  // setzt tft_status im ESP32
+  end;
+
+  main_proc:= FIRMWARE_START + 1;   // Main-Firmware-Vektor
+  LongWordToHex(main_proc, a_str);
+  Serial1_CRLF;
+  Serial1_sendComment(s_startfw);
+  Serial1_sendstringCRLF(a_str);
+  mdelay(100);  // Zeit für Ausgabe der Strings
+  if BootloaderUsed then
+    RestartFPGA;
+
+   // alle Interrupts entfernen, die im Bootloader verwendet wurden
+  Serial1_DeInit;
+  SysTimerDeInit;
+  SPI1_DeInit;
+  SPI2_DeInit;
+  // Dummy-Zugriff, damit Linker edit_array einbindet 
+  // und Stack Pointer nach unten verlegt
+  memset(@edit_array, 0, 4096);
+
+  int_save:= DisableInterrupts;
+  // Reset-Zustand wiederherstellen, Vektor-Tabelle
+  SCB_ICSR:= 0;
+  SCB_SHCRS:= 0;
+
+  NVIC_IntDisable(IVT_INT_SPI1);    // Disable SPI 1 interrupt
+  NVIC_IntDisable(IVT_INT_SPI2);    // Disable SPI 1 interrupt
+  NVIC_IntDisable(IVT_INT_I2C1_EV); // Disable TWI 1 interrupt
+  NVIC_IntDisable(IVT_INT_I2C1_ER); // Disable TWI 1 interrupt
+  NVIC_IntDisable(IVT_INT_TIM2);    // Disable TIMER 2 interrupt
+  NVIC_IntDisable(IVT_INT_USART1);  // Disable UART 1 interrupt
+  NVIC_IntDisable(IVT_INT_USART2);  // Disable UART 2 interrupt
+
+  NVIC_ICER0:= $FFFFFFFF;
+  NVIC_ICER1:= $FFFFFFFF;
+  NVIC_ICPR0:= $FFFFFFFF;
+  NVIC_ICPR1:= $FFFFFFFF;
+  
+  STK_CTRL.B0:= 0;    // Systick-Disable
+  PENDSTCLR_bit:= 1;  // Pending SysTick Clear Bit
+  MPU_CTRL:= 0;
+  RestoreInterrupts(int_save); // sorgt f�r CONTROL = 0
+  asm
+    ; RAM-Bereich $2000 0000 bis $2000 FFFC (DWords) l�schen
+    MOVW    R4, #0x0000
+    MOVT    R4, #0x2001   ; $20010000
+    MOVW    R0, #0
+    MOVT    R0, #0
+    ram_erase_lp:
+    SUB R4, #4
+    STR R0, [R4]
+    CMP R4, #0x20000000
+    BNE ram_erase_lp
+    
+    MOVW    R0, #0xD000    ; Neue Vektor-Tabelle bei $0000 D000
+    MOVT    R0, #0         ; $0000
+    MOVW    R4, #lo_addr(SCB_VTOR+0)
+    MOVT    R4, #hi_addr(SCB_VTOR+0)
+    DSB;
+    ISB;
+    STR R0, [R4]           ; Register SCB_VTOR schreiben, CONTROL muss 0 sein
+    DSB;
+    ISB;
+ 
+    LDR R4, [R0, #0]       ; Inhalt von VEC_TABLE_START+0
+    MOV SP, R4             ; Neuer Stack-Pointer VEC_TABLE_START+0
+
+    LDR R4, [R0, #4]       ; Reset-Vektor aus VEC_TABLE_START+4
+    MOVW LR, #0xFFFF       ; Link Register Reset Value
+    MOVT LR, #0xFFFF
+    BX R4
+    NOP                    ; wird nicht mehr ausgef�hrt, weiter mit Main-FW
+  end;
+end.

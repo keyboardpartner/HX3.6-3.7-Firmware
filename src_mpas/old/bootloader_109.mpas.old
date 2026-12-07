@@ -51,7 +51,7 @@
 // p=1 FPGA, p=2 FW, p=4 DF
 // BKUP-Word 2 = Update-BitFlags LSW, siehe Excel-Tabelle DFU_FileList.xlsx
 // BKUP-Word 3 = Update-BitFlags MSW
-// BKUP-Word 4 = Unix-Timestamp LSW, Sendezeit/-Datum der Tabelle
+// BKUP-Word 4 = Unix-Timestamp LSW, Sendezeit/-Datum der Tabelle)
 // BKUP-Word 5 = Unix-Timestamp MSW
 
 // Version #1.04: DFU auch ohne Display möglich, wenn FW nicht gefunden
@@ -87,14 +87,14 @@ const
 
   //             '----------------'
   lcd_bl_str0  = 'HX3 Sound Engine';
-  lcd_bl_str1  = 'BootLoader #1.1b';
+  lcd_bl_str1  = 'BootLoader #1.09';
   
   bl_ver_str   = '/ KBP ' + lcd_bl_str1;
   bl_cmd_str   = '/ BootloadCmd: $';
   bl_invalid_inp_str = '/ Invalid key, try again';
   bl_fck_str   = '/ FCK AFD, FCK TRMP, FCK NZS!'; // nur Anzeige, kein Kommando
 
-  serial_MenuItems: Array[0..9] of String[22] = (
+  serial_MenuItems: Array[0..8] of String[22] = (
   //  '--------------------'
       '/ 0 = Exit to HX3',  // 0 Exit Bootloader
       '/ 1 = SD Directory', // 1 List SD Card Directory
@@ -104,8 +104,7 @@ const
       '/ 5 = Start DFU',    // 5 Start DFU Upload
       '/ 6 = Stop DFU & FPGA',    // 6 Stop DFU Upload
       '/ 7 = Reload FPGA',  // 7 Reload FPGA
-      '/ 8 = Unpack Upload',  // 8 from DFU or WIFI
-      '/ Press key 0..9'
+      '/ Press key 0..8'
   );
 
   // Update-Menu-Optionen:
@@ -226,7 +225,7 @@ Procedure SerialActionMsg(menu_item: Integer);
 begin
   a_str:= lcd_MenuItems1[menu_item];
   rtrim(a_str);
-  Serial1_sendstring(s_prefix_str + a_str + ' ');
+  Serial1_sendComment(a_str + ' ');
   a_str:= lcd_MenuItems2[menu_item];
   rtrim(a_str);
   Serial1_sendstring(a_str);
@@ -235,7 +234,7 @@ end;
 function CheckFirmware(msg_on: Boolean): Boolean;
 // liefert TRUE wenn Firmware vorhanden
 const
-  msg_fw_str  = '/ Firmware check, start $E000:';
+  msg_fw_str  = '/ Firmware check, start:';
   msg_vec_str = '/ Main vector table, VTOR = $';
   msg_dots = '...';
 var  
@@ -349,11 +348,9 @@ const
   s_init_fpga_str = '/ FPGA Init';
 begin
   SPI_InitFPGA(true);  // FPGA neu laden
+  DF_Start_DSP;
   eep_BoardInfo.FPGAloaded:= SPI_CheckFPGA(false); // sperrt ggf. FPGA wenn fail
-  if eep_BoardInfo.FPGAloaded then begin
-    DF_LoadScanDriver; // muss sofort wieder einsatzbereit sein
-    SPI_ResetScan;
-  end else begin
+  if not eep_BoardInfo.FPGAloaded then begin
     SPI_CheckFPGA(true);
     ErrorFlags:= ErrorFlags or (1 shl ce_fpgaErr);
   end;
@@ -362,6 +359,34 @@ begin
 end;
 
 // #############################################################################
+
+procedure UnpackDFU(override_same: Boolean);
+// holt DFU aus QSPI-Flash, entpackt und schreibt Firmware/FPGA
+// Override Same Image check wenn override_same = TRUE
+var
+  my_err: Word; // Bit Nummer ce_noErr wird gesetzt
+begin
+  SerialActionMsg(c_menu_unpackdfu);
+  Serial1_CRLF;
+  // Update aus SAM-QSPI-Flash
+  LEDactivity:= true;
+  DisplayMenuItem(c_menu_unpackdfu);
+  // Blocks anhand DFUDL kopieren, auch Firmware
+  my_err:= DF_CopyUpdateFromQSPI(true, override_same); // startet nach Abschluss DSP neu
+  IFL_ErrorMessage(my_err);
+  DisplayMenuItem(MenuItem);
+  if CheckDFerrors then
+    ErrorFlags:= ErrorFlags or (1 shl ce_DFwriteErr);
+  if not SPI_CheckFPGA(false) then begin
+    ErrorFlags:= ErrorFlags or (1 shl ce_fpgaErr);
+    //UpdateSource:= c_updsource_failsafe; // Failsafe-Image versuchen
+  end;
+  if not CheckFirmware(false) then begin
+    ErrorFlags:= ErrorFlags or (1 shl ce_firmwareErr);
+    //UpdateSource:= c_updsource_failsafe; // Failsafe-Image versuchen
+  end;
+  AnyUpdateDone:= my_err = 0;
+end;
 
 procedure HandleBootloaderRequest(command: Word);
 // Gesetzte Boot-Flag-Bits auswerten
@@ -424,39 +449,19 @@ begin
   
   if (command = c_blcmd_startdfu) then begin
     AnyUpdateDone:= false;
-    DF_StartDFU;
+    DF_Start_DSP;
     Serial1_sendstringCRLF(s_dfu_started);
   end;
 
   if (command = c_blcmd_stopdfu) then begin
     AnyUpdateDone:= false;
-    DF_StopDFU(false);
+    DF_Stop_DSP();
     Serial1_sendstringCRLF(s_dfu_stopped);
   end;
 
   if (command = c_blcmd_unpackdfu) then begin
-    SerialActionMsg(c_menu_unpackdfu);
-    Serial1_CRLF;
-    // Update aus SAM-QSPI-Flash
-    LEDactivity:= true;
-    DisplayMenuItem(c_menu_unpackdfu);
-    // Blocks anhand DFUDL kopieren
-    my_err:= DF_CopyDFUimageFromSAM(true);  // auch Firmware
-    DF_StartDFU;
-    IFL_ErrorMessage(my_err);
-    DisplayMenuItem(MenuItem);
-    if CheckDFerrors then
-      ErrorFlags:= ErrorFlags or (1 shl ce_DFwriteErr);
-    if not SPI_CheckFPGA(false) then begin
-      ErrorFlags:= ErrorFlags or (1 shl ce_fpgaErr);
-      //UpdateSource:= c_updsource_failsafe; // Failsafe-Image versuchen
-    end;
-    if not CheckFirmware(false) then begin
-      ErrorFlags:= ErrorFlags or (1 shl ce_firmwareErr);
-      //UpdateSource:= c_updsource_failsafe; // Failsafe-Image versuchen
-    end;
+    UnpackDFU(false);
     RestartFPGA; //  damit nicht erneut geladen wird
-    AnyUpdateDone:= my_err = 0;
   end;
 
   // ----------------------------- FAILSAFE ------------------------------------
@@ -581,24 +586,23 @@ begin
   Serial1_CRLF;
   BootloaderCommand:= 0;
   case key of
-    48: ExitMenu:= true; // 0
-    49: begin // 1
+    48: ExitMenu:= true;
+    49: begin
       SD_Init;
       SD_DirSerial;
       Serial1_BLprompt;
       end; 
-    50: HandleBootloaderRequest(c_blcmd_sdload);  // 2
-    51: HandleBootloaderRequest(c_blcmd_failsafe_fpga); // 3
-    52: HandleBootloaderRequest(c_blcmd_failsafe_fw); // 4
-    53: HandleBootloaderRequest(c_blcmd_startdfu); // 5
-    54: HandleBootloaderRequest(c_blcmd_stopdfu); // 6
+    50: HandleBootloaderRequest(c_blcmd_sdload);
+    51: HandleBootloaderRequest(c_blcmd_failsafe_fpga); // '2'
+    52: HandleBootloaderRequest(c_blcmd_failsafe_fw); // '3'
+    53: HandleBootloaderRequest(c_blcmd_startdfu); // '4'
+    54: HandleBootloaderRequest(c_blcmd_stopdfu); // '5'
     55: begin
-        RestartFPGA; // 7
+        RestartFPGA; // '6'
         Serial1_BLprompt;
-      end;
-    56: HandleBootloaderRequest(c_blcmd_unpackdfu);   // 8
-    57: begin   // 9
-        Serial1_sendstringCRLF(bl_fck_str);  // 9 = nur Anzeige, kein Kommando
+      end; 
+    56: begin
+        Serial1_sendstringCRLF(bl_fck_str);  // '6' nur Anzeige, kein Kommando
         Serial1_BLprompt;
       end
   else begin
@@ -682,7 +686,6 @@ begin
       until LCD_TWI_GetButtons = 0;
     end;
   until ExitMenu or ExitBootloaderMenuWhenDone;
-  BootloaderCommand:= 0; // keine weiter Aktion nach Beendigung
 end;
 
 // #############################################################################
@@ -725,8 +728,6 @@ begin
   bkp_init;
   BootloaderCommand:= bkp_read(0);
   WordToHex(BootloaderCommand, a_str);
-  if (BootloaderCommand and $55A0) <> $55A0 then
-    BootloaderCommand:= 0;
   Serial1_sendstring(bl_cmd_str);
   Serial1_sendstringCRLF(a_str);
   ExitBootloaderMenuWhenDone:= false;
@@ -735,16 +736,11 @@ begin
   ExitMenu:= false;
   AnyUpdateDone:= false;
   SysTimerInit; // initialisiert auch LED-Ports
-  UpdateBitFlags:= 0;
-  UpdateTimeStamp:= 0;
   ErrorFlags:= 0;
 {$IFDEF DEBUG_SD}
   if SD_present then
     SD_DirSerial;
 {$ENDIF}
-  //memset(@DFUDL, 0, sizeof(DFUDL));
-  for idx:= 0 to 511 do
-    edit_array[idx]:= 0;
 
   RestartFPGA;
   DFUactive:= false;
@@ -780,7 +776,10 @@ begin
     // kein LCD, wurde aber angefordert
     ListSerialCommands;
     if SD_present then
-      HandleBootloaderRequest(c_blcmd_sdload);
+      HandleBootloaderRequest(c_blcmd_sdload)
+    else
+      HandleBootloaderRequest(c_blcmd_startdfu);  
+
     if (BootloaderCommand = c_blcmd_menu) then
       aBool:= true
     else 
@@ -792,29 +791,32 @@ begin
         if CheckDFUdone then  // DFU wurde soeben beendet
           HandleBootloaderRequest(c_blcmd_unpackdfu);
         mDelay(20);
-      until (ExitMenu or ExitBootloaderMenuWhenDone);
-      BootloaderCommand:= 0; // keine weitere Aktion
+      until (ExitMenu or ExitBootloaderMenuWhenDone); 
       // ExitBootloaderMenuWhenDone wurde ggf. in DF_CopyDFUimageFromSAM gesetzt
     end else
       Serial1_CRLF;
+    BootloaderCommand:= 0;   
   end;
 
   if (BootloaderCommand = c_blcmd_menu) then
     MenuLoop;
-  if BootloaderCommand <> 0 then
-    HandleBootloaderRequest(BootloaderCommand);
-
+    
   Serial1_CRLF;
-  DF_StopDFU(false);   // SAM-MCU Reset, wird erst in MCU-FW zurückgenommen
+  DF_Stop_DSP();   // SAM-MCU Reset, wird erst in MCU-FW zurückgenommen
  
   if AnyUpdateDone then begin
     bkp_write(0, c_blcmd_done);   // done Sema für Firmware
     bkp_write(1, ErrorFlags);
     // Flags tatsächlich beschriebene Teile
-    bkp_write(2, Word(UpdateBitFlags));
-    bkp_write(3, Word(UpdateBitFlags shr 16));
-    bkp_write(4, Word(UpdateTimeStamp));
-    bkp_write(5, Word(UpdateTimeStamp shr 16));
+    bkp_write(2, Word(UpdatedPartsCount));
+    bkp_write(3, 0);
+    bkp_write(4, 0);
+    bkp_write(5, 0);
+    if not eep_BoardInfo.FPGAloaded then begin
+      SPI_CheckFPGA(true);
+      SystemReset;  // nicht geklappt, nochmal von vorn
+    end;
+    mDelay(1000);
   end else
     bkp_write(0, 0);             // nicht passiert
   bkp_shutdown();
@@ -841,10 +843,6 @@ begin
   Serial1_sendstring(msg_startfw_str);
   Serial1_sendstringCRLF(a_str);
   mDelay(100);  // Zeit für Ausgabe der Strings
-  if not eep_BoardInfo.FPGAloaded then begin
-    SPI_CheckFPGA(true);
-    SystemReset;  // nicht geklappt, nochmal von vorn
-  end;
 
    // alle Interrupts entfernen, die im Bootloader verwendet wurden
   Serial1_DeInit;
@@ -854,7 +852,7 @@ begin
   // Dummy-Zugriff, damit Linker edit_array einbindet 
   // und Stack Pointer nach unten verlegt
   memset(@edit_array, 0, 4096);
-  edit_array[0]:= 0;
+
   int_save:= DisableInterrupts;
   // Reset-Zustand wiederherstellen, Vektor-Tabelle
   SCB_ICSR:= 0;

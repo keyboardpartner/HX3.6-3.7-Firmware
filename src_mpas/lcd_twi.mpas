@@ -13,9 +13,15 @@
 
 unit lcd_twi;
 
-uses twi_systimer, serial1, avrco_compat;
+uses twi_systimer, serial1, avrco_compat, const_def, edit_vals;
 
-type t_LCD_cgarr = Array[0..7] of Byte;
+type 
+  t_LCD_cgarr = Array[0..7] of Byte;
+  
+  t_espstatus = Record
+    buttons: Byte;
+    menuidx: Byte;
+  end;
 
   procedure LCD_TWI_Init();
   procedure LCD_TWI_WriteCG(cg_char: Byte; var cg_arr: t_LCD_cgarr);
@@ -31,12 +37,34 @@ type t_LCD_cgarr = Array[0..7] of Byte;
   procedure LCD_TWI_NoCursor;
   function LCD_TWI_GetButtons: Byte;
 
+  procedure TFT_TWI_Init();
+  // für zweizeilige Anzeige String mit #10 aufteilen:
+  procedure TFT_TWI_WriteMsgStr(var lcd_str: String[64]; timeout: Word; msgtype: Byte);
+  procedure TFT_TWI_drawUnpackNumber(number: Integer);
+  procedure TFT_TWI_SendBoardInfo();
+  
+  procedure TFT_TWI_CmdToESP(status: Byte);
+  
+  function TFT_TWI_GetStatus: t_espstatus;
+  function TFT_TWI_GetStableStatus: t_espstatus; // muss 2x gleich sein
+  procedure TFT_TWI_WaitBtnRelease;
+  procedure TFT_TWI_WaitForMenu(min_menuidx, max_menuidx: Byte);
+  procedure TFT_TWI_SendStatus(bl_active, bl_busy, bl_sdpresent: Boolean);
+
+
 var
   LCD_TWI_present: Boolean;
+  TFT_TWI_present: Boolean;
   lcd_str: String[16];   // allgemein verwendbar für Anzeigezwecke, 1 Zeile
-  
-const PCA9555_0 = $20;
+  tft_status,
+  new_tft_status,
+  old_tft_status: t_espstatus;
+  tft_status_w: Word at tft_status;
+  new_tft_status_w: Word at new_tft_status;
+  old_tft_status_w: Word at old_tft_status;
 
+const PCA9555_0 = $20;
+  TFT_ESP_ADDR = $21;
 
 // -----------------------------------------------------------------------------
 
@@ -46,6 +74,10 @@ implementation
 var data_ : array[16] of byte;
     lcd_x, lcd_y, dd_addr: Byte;
     idx: Word;
+    
+    tft_status_d0, tft_status_d1: t_espstatus;
+    tft_status_d0_w: Word at tft_status_d0;
+    tft_status_d1_w: Word at tft_status_d1;
 
 // #############################################################################
 
@@ -153,7 +185,7 @@ var buttons_temp: Byte;
 begin
   if LCD_TWI_present then begin
     buttons_temp:= LCD_TWI_ReadButtons;
-    mDelay(10);
+    mdelay(10);
     buttons_temp:= buttons_temp and LCD_TWI_ReadButtons;
   end else
     buttons_temp:= 0;
@@ -241,10 +273,11 @@ begin
 end;
 
 procedure LCD_TWI_WriteStr(var lcd_str: String[32]);
-var s_idx: Word;
+var s_idx, s_len: Word;
 begin
+  s_len:= strlen(lcd_str);
   if LCD_TWI_present then
-    for s_idx:= 0 to strlen(lcd_str) - 1 do
+    for s_idx:= 0 to s_len - 1 do
       LCD_TWI_WriteChar(lcd_str[s_idx]);
 end;
 
@@ -252,7 +285,7 @@ procedure LCD_TWI_WriteVal(num_val: Integer; width: Word);
 // nur Leerzeichen entfernen wenn width = 0
 var num_str: String[7];
 begin
-  if LCD_TWI_present then begin
+  if LCD_TWI_present or TFT_TWI_present then begin
     IntToStr(num_val, num_str);
     if width = 0 then
       ltrim(num_str)
@@ -263,12 +296,13 @@ begin
 end;
 
 procedure LCD_TWI_WriteValFill0(num_val: Integer; width: Word);
+const s_0000 = '0000';
 var num_str: String[7];
 begin
-  if LCD_TWI_present then begin
+  if LCD_TWI_present or TFT_TWI_present then begin
     IntToStr(num_val, num_str);
     ltrim(num_str);
-    num_str:= '0000' + num_str;
+    num_str:= s_0000 + num_str;
     str_cut_left(num_str, length(num_str) - width);
     LCD_TWI_WriteStr(num_str);
   end;
@@ -277,20 +311,18 @@ end;
 // #############################################################################
 
 procedure LCD_TWI_Init();
-const
-  msg_lcdok_str = '/ LCD found';
 begin
   // Rotary Encoder A/B
   LCD_TWI_present:= TWI_Stat(PCA9555_0);
   if LCD_TWI_present then begin
-    mDelay(10);
-    Serial1_sendstringCRLF(msg_lcdok_str);
+    mdelay(10);
+    Serial1_sendCommentCRLF(s_lcd_found);
     LCD_TWI_SetWriteMode;
-    mDelay(15);
+    mdelay(15);
     LCD_TWI_WriteCmd($30);
-    mDelay(5);
+    mdelay(5);
     LCD_TWI_WriteCmd($30);   // 8-Bit-Mode
-    mDelay(5);
+    mdelay(5);
     LCD_TWI_WriteCmd($38);   // zweizeilig, 5x8 Matrix
     LCD_TWI_WriteCmd($08);   // Display löschen, Cursor OFF
     LCD_TWI_WaitBusy;
@@ -298,10 +330,168 @@ begin
     LCD_TWI_WaitBusy;
     LCD_TWI_WriteCmd($0C);   // Display ON
   end else
-    mDelay(50);
+    mdelay(50);
   lcd_x:= 0;
   lcd_y:= 0;
   dd_addr:= 0;
 end;
+
+// #############################################################################
+// für Bootloader gebraucht, da SPI evt. nicht verfügbar
+// #############################################################################
+
+procedure TFT_TWI_WriteMsgStr(var lcd_str: String[64]; timeout: Word; msgtype: Byte);
+// String auf TFT anzeigen, #10 LF zur Trennung von 2 Zeilen
+var s_idx, s_len: Word;
+begin
+  if TFT_TWI_present then begin
+    s_len:= strlen(lcd_str);
+    twi_buf[0]:= msgtype;    // Write Str Cmd
+    twi_buf[1]:= s_len + 2;  // payload length + 2 bytes for timeout word
+    twi_buf[2]:= lo(timeout);
+    twi_buf[3]:= hi(timeout);
+    memcpy(@twi_buf[4], @lcd_str, s_len);
+    // for s_idx:= 0 to s_len - 1 do
+    //  twi_buf[s_idx + 4]:= lcd_str[s_idx];
+    twi_buf[s_len + 4]:= 0;
+    I2C1_Start();  // issue I2C start signal
+    I2C1_Write(TFT_ESP_ADDR, @twi_buf, s_len + 5, END_MODE_STOP);
+  end;
+end;
+
+procedure TFT_TWI_drawUnpackNumber(number: Integer);
+// Unpack-Fortschritt auf TFT anzeigen
+begin
+  if TFT_TWI_present then begin
+    twi_buf[0]:= TWI_ESPCMD_DRAW_UNPACK_NUM; // Write Number Cmd
+    twi_buf[1]:= 2;                          // payload 2 bytes
+    twi_buf[2]:= lo(number);
+    twi_buf[3]:= hi(number);
+    I2C1_Start();                            // issue I2C start signal
+    I2C1_Write(TFT_ESP_ADDR, @twi_buf, 4, END_MODE_STOP); // 4 bytes total
+  end;
+end;
+
+procedure TFT_TWI_CmdToESP(status: Byte);
+// Acknowledge, Status oder Command senden
+begin
+  if TFT_TWI_present then begin
+    twi_buf[0]:= status;    // Write Number Cmd
+    twi_buf[1]:= 0;         // no payload
+    I2C1_Start();           // issue I2C start signal
+    I2C1_Write(TFT_ESP_ADDR, @twi_buf, 2, END_MODE_STOP); // 2 bytes total
+    mdelay(25);
+  end;
+end;
+
+procedure TFT_TWI_SendBoardInfo();
+// Boardinfo-Block per TWI senden
+begin
+  if TFT_TWI_present then begin
+    twi_buf[0]:= TWI_ESPCMD_BOARDINFO;    // Write Boardinfo Cmd
+    twi_buf[1]:= sizeof(eep_BoardInfo);   // payload length
+    memcpy(@twi_buf[2], @eep_BoardInfo, sizeof(eep_BoardInfo));
+    I2C1_Start();  // issue I2C start signal
+    I2C1_Write(TFT_ESP_ADDR, @twi_buf, sizeof(eep_BoardInfo) + 2, END_MODE_STOP);
+  end;
+end;
+
+procedure TFT_TWI_SendStatus(bl_active, bl_busy, bl_sdpresent: Boolean);
+var status_b: Byte;
+begin
+  if TFT_TWI_present then begin
+    twi_buf[0]:= TWI_ESPCMD_SETSTATUS;    // Write Status Cmd
+    twi_buf[1]:= 1;   // payload length
+    status_b:= 0;
+    if CheckFlags.FirmwareLoaded then
+      status_b:= 1;                // Bit 0
+    if CheckFlags.FPGAloaded then
+      status_b:= status_b or 2;    // Bit 1
+    if bl_sdpresent then
+      status_b:= status_b or 4;    // Bit 2
+    if bl_active then
+      status_b:= status_b or 64;   // Bit 6
+    if bl_busy then
+      status_b:= status_b or 128;  // Bit 7
+    twi_buf[2]:= status_b;
+    I2C1_Start();  // issue I2C start signal
+    I2C1_Write(TFT_ESP_ADDR, @twi_buf, 3, END_MODE_STOP);
+  end;
+end;
+
+// #############################################################################
+
+function TFT_TWI_GetStatus: t_espstatus;
+// Command senden, EIN Byte lesen  (mehrere funktioniert nicht!)
+// menuidx: Bootloader-Menüindex, bzw. txStatus (NONE/BUSY/BOOTING), wenn kein Bootloader-Menü aktiv ist
+// buttons: Button State (encoder.getButtons())
+
+// Der ESP32-I2C-Slave kann nicht "on the fly" antworten: Der TX-FIFO muss VOR dem Lesen durch den Master gefüllt sein.
+// Der Request-Callback wird erst nach Ende des Master-Lesezugriffs (STOP) aufgerufen. Daten, die dort geschrieben werden,
+// kommen erst beim NÄCHSTEN Lesen beim Master an. Daher wird die Antwort auf GETSTATUS schon in twi_onReceive() geladen.
+// Master-Ablauf: Kommando schreiben, STOP, 1..2 ms warten, dann Bytes lesen (kein Repeated Start).
+begin
+  if TFT_TWI_present then begin
+    twi_buf[0]:= TWI_ESPCMD_GETSTATUS;    // Write Register Cmd
+    // no payload, no length byte!
+    I2C1_Start();  // issue I2C start signal
+    I2C1_Write(TFT_ESP_ADDR, @twi_buf, 1, END_MODE_STOP);  // END_MODE_RESTART
+    twi_dw:= 0;
+    delay_us(250);
+    I2C1_Start();  // issue I2C start signal
+    I2C1_Read(TFT_ESP_ADDR, @twi_buf, 1, END_MODE_STOP);
+    result.menuidx:= twi_b and $0F;
+    result.buttons:= twi_b shr 4;
+  end else begin
+    result.buttons:= 0;
+    result.menuidx:= 0;
+  end;
+end;
+
+function TFT_TWI_GetStableStatus: t_espstatus;
+// wie TFT_TWI_GetStatus, wartet jedoch auf zwei gleiche Ergebnisse
+begin
+  tft_status_d0_w:= $5555;
+  repeat
+    tft_status_d1_w:= tft_status_d0_w;
+    tft_status_d0:= TFT_TWI_GetStatus();
+    mdelay(1);
+  until (tft_status_d0_w = tft_status_d1_w);
+  result:= tft_status_d0;
+end;
+
+procedure TFT_TWI_WaitBtnRelease;
+// Warte, bis alle Buttons auf dem TFT losgelassen sind
+begin
+  while TFT_TWI_GetStableStatus().buttons <> 0 do
+    mdelay(25);
+end;
+
+procedure TFT_TWI_WaitForMenu(min_menuidx, max_menuidx: Byte);
+// Warte, bis TFT das Menü gewechselt hat
+begin
+  repeat
+    tft_status:= TFT_TWI_GetStableStatus();
+    mdelay(25);
+  until (tft_status.menuidx >= min_menuidx)
+  and (tft_status.menuidx <= max_menuidx);
+end;
+
+// #############################################################################
+
+procedure TFT_TWI_Init();
+begin
+  TFT_TWI_present:= TWI_Stat(TFT_ESP_ADDR);
+  if TFT_TWI_present then begin
+    Serial1_sendCommentCRLF(s_tft_found);
+    twi_dw:= 0;
+    for idx:= 0 to 5 do begin
+      I2C1_Start();  // issue I2C start signal
+      I2C1_Read(TFT_ESP_ADDR, @twi_buf, 1, END_MODE_STOP);
+      mdelay(1);
+    end;
+  end;
+end;
+
 
 end.

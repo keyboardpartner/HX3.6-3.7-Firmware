@@ -36,6 +36,7 @@ uses const_def, var_def, twi_systimer, avrco_compat, edit_offsets, edit_defaults
 var
   eep_BoardInfo: TBoardInfo; aligned 4;  // enth�lt Seriennummern und Lizenzen
   edit_array: TeditArray8; absolute c_edit_addr;
+  CheckFlags: TcheckFlags;
 
 // #############################################################################
 {$IFDEF BOOTLOADER}
@@ -338,6 +339,8 @@ var
 
 // #############################################################################
 
+  // Halfmoon Switch, 0=Slow, 1=Center, 2=Fast
+  edit_halfmoonswitch: Byte; absolute c_edit_addr + 256;
 
   edit_knobs: Array[0..7] of Byte; absolute c_edit_addr + 260;
 // @4, #1260 ff. "Drehkn�pfe", exklusive Stellungen, werden auf edit- oder Tab-Wert

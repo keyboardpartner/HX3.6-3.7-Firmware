@@ -21,7 +21,8 @@
 unit events;
 
 uses twi_systimer, const_def, var_def, edit_vals, edit_offsets, dataflash,
-  avrco_compat, serial2, midi_com, osc_com, messages, menu_entries, nuts_bolts;
+  avrco_compat, serial2, midi_com, osc_com, messages, menu_entries, nuts_bolts,
+  spi_rw, lcd_twi;
 
 procedure EventsInit;
 
@@ -30,6 +31,8 @@ procedure InvalEditIdxEvent(edit_idx, pvalue: Word);
 procedure NewParamEvent(param: Word; pvalue:DWord; event_source: Word);
 
 procedure FillEventSource(start_idx, count, event_source: Word);
+
+procedure RotaryEventToHalfmoon;
 
 const
 
@@ -448,6 +451,16 @@ end;
 
 // #############################################################################
 
+procedure RotaryEventToHalfmoon;
+// für Anzeige auf neuem Wifi-Panel
+begin
+  if edit_LogicalTab_LeslieFast then
+    edit_halfmoonswitch:= 2 // Fast position
+  else
+    edit_halfmoonswitch:= 0; // Slow position
+  if edit_LogicalTab_LeslieRun = 0 then
+    edit_halfmoonswitch:= 1; // Stop position
+end;
 
 procedure NewEditIdxEvent(edit_idx, pvalue, event_source: Word);
 // allgemeiner Event im Bereich 0 bis 511
@@ -460,6 +473,10 @@ begin
     if ValueInRange(edit_idx, 0268, 0271) and (PresetStoreRequest) then
       exit;
     event_array[edit_idx]:= event_source;
+    if edit_idx = c_LogicalTab_LeslieRun then
+      RotaryEventToHalfmoon;
+    if edit_idx = c_LogicalTab_LeslieFast then
+      RotaryEventToHalfmoon;
   end;
 end;
 

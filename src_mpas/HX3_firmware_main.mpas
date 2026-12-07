@@ -13,14 +13,6 @@
 //    Oscillator:      72000000 Hz
 //    SW:              mikroPascal PRO for ARM v6.20
 
-// TFT Calibration Constants, 6 Messungen
-// A:00008055, B:00000000, C:FFF35790, D:FFFFFF9F, E:00004CD2, F:FFF21104
-// A:00008190, B:0000003D, C:FFF11DC5, D:FFFFFD04, E:00004DC0, F:FFF40D5A
-// A:00008035, B:00000096, C:FFF29983, D:FFFFFEB4, E:00004C0B, F:FFF4B477
-// A:00008106, B:FFFFFF4A, C:FFF1DC32, D:FFFFFE36, E:00004CD5, F:FFF57398
-// A:0000801A, B:000000D9, C:FFF07056, D:FFFFFF67, E:00004EC8, F:FFEBE6C0
-// A:0000815B, B:FFFFFFA4, C:FFF0059D, D:FFFFFE77, E:00004D53, F:FFF2143D
-
 // #############################################################################
 // Nach Kompilierung darauf achten, dass StackPointer in NVIC-Tabelle
 // auf $2000EFFC steht (gleicher Wert wie Bootloader)!
@@ -70,18 +62,19 @@ const
 var
   temp_w, idx: word;
   sometimes_counter : word;
-  new_status: Byte;
+  status_timeout: Word;
 
 procedure LCDinfoAndCheckForUpdates;
 const
+  sernum_str = 'SerN #';
   lcd_upd_str = 'Updated parts';
   parts_str = '/ Update err&part flags: $';
   lcd_fpga_fail_str = 'FPGA FAILED!';
-  lcd_param_str = 'Updating Params';
-var updated_parts: DWord;
-   bootloader_msg, error_msg,
-   param, value, pcount2: Word;
+  s_updatedfiles = '/ Updated files:';
+var updated_partcount: Word;
+   bootloader_msg, error_msg: Word;
    hex_str: String[15];
+   status: Byte;
 begin
   // Bootloader-Info auswerten
   bkp_init;
@@ -89,28 +82,26 @@ begin
   error_msg:= bkp_read(1);     // ErrorFlags
   WordToHex(error_msg, hex_str);
   Serial1_sendstring(parts_str + hex_str);
-  updated_parts:= (bkp_read(3) shl 16) or bkp_read(2);
-  LongWordToHex(updated_parts, hex_str);
+  updated_partcount:= bkp_read(2);
+  WordToHex(updated_partcount, hex_str);
   Serial1_sendstringCRLF(' ' + hex_str);
+  
+  LongWordToStr(eep_BoardInfo.FPGAsernum, hex_str);
   if LCD_TWI_present then begin
     LCD_TWI_Clr;
     LCD_TWI_WriteStr(s_LCD1Str);
     LCD_TWI_XY(0, 1);
-    LongWordToStr(eep_BoardInfo.FPGAsernum, hex_str);
     ltrim(hex_str);
-    LCD_TWI_WriteStr('SerN #' + hex_str);
+    LCD_TWI_WriteStr(sernum_str + hex_str);
     LCD_TWI_ClrEol;
-    mDelay(1500);
-    if (bootloader_msg = c_blcmd_done) then begin
-      LCD_TWI_Clr;
-      LCD_TWI_WriteStr(lcd_upd_str);
-      LCD_TWI_XY(0, 1);
-      LCD_TWI_WriteStr('Flags: ');
-      LCD_TWI_WriteStr(hex_str);
-      mDelay(1500);
-    end;
   end;
-  
+  mDelay(1000);
+
+  if TFT_TWI_present and not eep_BoardInfo.FPGAloaded then begin
+    TFT_TWI_CmdToESP(TWI_ESPCMD_BLERR_FPGA);
+    mDelay(1500);
+    TFT_TWI_CmdToESP(TWI_ESPCMD_BLEXIT);
+  end;
   if LCD_TWI_present and not eep_BoardInfo.FPGAloaded then begin
     LCD_TWI_XY(0, 1);
     LCD_TWI_WriteStr(lcd_fpga_fail_str);
@@ -119,41 +110,19 @@ begin
   end;
 
   // Update-Liste vorhanden?
-  DF_ReadBlock(c_param_update_list_DF, 4096);
-  if (BlockBuffer32[c_validflag_DW] = c_updatelist_magicflag)
-  and (BlockBuffer32[c_param_count_DW] > 0) then begin
-    if LCD_TWI_present then begin
-      LCD_TWI_Clr;
-      LCD_TWI_WriteStr(lcd_param_str);
-    end;
-    idx:= 0;
-    pcount2:= BlockBuffer32[c_param_count_DW] * 2;
-    repeat
-      param:= BlockBuffer16[idx];
-      inc(idx);
-      value:= BlockBuffer16[idx];
-      inc(idx);
-      NewParamEvent(param, value, c_to_fpga_event_source);
-      if LCD_TWI_present then begin
-        LCD_TWI_XY(0, 1);
-        LCD_TWI_WriteVal(param, 4);
-        LCD_TWI_WriteChar('=');
-        LCD_TWI_WriteVal(value, 3);
-        LCD_TWI_ClrEol;
-        mDelay(100);
+  if (updated_partcount <> 0) then begin
+    DF_ReadBlock(c_update_info_DF, 4096); // alten DFUDL Block mit Timestamp lesen
+    memcpy(@DFUDL, @BlockBuffer8, 4096);
+    UpdatedPartsCount:= 0;
+    Serial1_sendstringCRLF(s_updatedfiles);
+    while DFUDL.FileEntries[UpdatedPartsCount].FileEntryCount <> 0 do begin
+      Serial1_sendstringCRLF('/ ' + DFUDL.FileEntries[UpdatedPartsCount].FileNameCstr);
+      if TFT_TWI_present then begin
+        TFT_TWI_WriteMsgStr(lcd_upd_str + #10 + DFUDL.FileEntries[UpdatedPartsCount].FileNameCstr, 0, TWI_ESPCMD_DRAW_BLBOX);
+        mDelay(500);
       end;
-    until (idx > pcount2) or (param = 0) or (param = $FFFF);
-    if LCD_TWI_present then begin
-      LCD_TWI_XY(0, 1);
-      LCD_TWI_WriteStr(s_script_ended);
-      LCD_TWI_ClrEol;
-      mDelay(1500);
+      inc(UpdatedPartsCount);
     end;
-    SR_StoreDefaults;  // ge�nderte Werte gleich abspeichern
-    SR_Init; // Defaults erneut laden
-    DF_Unprotect;
-    DF_EraseBlock(c_param_update_list_DF); // Liste l�schen, nicht nochmal
-    DF_protect;
   end;
   for idx:= 0 to 5 do
     bkp_write(idx, 0);
@@ -174,6 +143,7 @@ procedure MainTasks;
 const
   dsp_ok_str = '/ SAM5504 DSP OK, version #';
   dsp_failed_str = '/ ERR: DSP failed!';
+var tft_status: Byte;
 begin
 
   if ReloadRequest then begin
@@ -222,12 +192,6 @@ begin
     SR_LoadCommonPreset(0);
     ADC_ReadAndChangesToEdit;
     FillBlock(@PresetInvalids, sizeof(PresetInvalids), 0);
-
-{$IFDEF USE_EVETFT}
-    TFT_PWRDN:= true;  // EVT TFT Reset aufheben
-    Serial1_sendstringCRLF('/ TFT Init');
-    InitVTFTStack();
-{$ENDIF}
     InitMsgEnable:= false;
     Serial2_CRLF;
     Serial2_sendChar('>');
@@ -236,6 +200,8 @@ begin
     NewEditIdxEvent(c_LowerVoice, edit_1stDBselect, c_control_event_source);
     NB_VibknobToVCbits;
     AC_ExecEditChanges;
+    // Reload-Meldung an ESP32 Panel
+    TFT_TWI_CmdToESP(TWI_ESPCMD_RELOAD);
   end;
   
   if SaveDefaultsRequest and IsSysTimerZero(c_SaveDefaultsTimer) then begin
@@ -271,6 +237,24 @@ begin
     begin
       MIDI_SendChangedSwell(MIDI_NewSwellVal);
       SWI_HandleOEMpreampCtrl;
+     end;
+  5:
+    begin
+      if TWI_timeout then
+        TWI_Init; // keep TWI idle on error
+      inc(status_timeout);
+      if status_timeout > 15 then begin
+        old_tft_status_w:= new_tft_status_w;
+        new_tft_status:= TFT_TWI_GetStatus;
+        if old_tft_status_w <> new_tft_status_w then begin
+          Serial1_sendComment(s_tft_status);
+          Serial1_sendWordHex(new_tft_status_w);
+          Serial1_CRLF;
+        end;
+        CheckFlags.FirmwareLoaded:= true; // davon gehen wir hier aus...
+        TFT_TWI_SendStatus(false, false, SD_present);
+        status_timeout:= 0;
+      end;
     end;
   6:
     begin
@@ -319,8 +303,7 @@ end;
 // #############################################################################
 
 procedure InitMain();
-const 
-  mhz_str = ' MHz';
+
 begin
   PortInit(); // in var_def.mpas
   BT_RST:=  false;     // WIFI Reset
@@ -329,35 +312,50 @@ begin
   EventsInit;
   LEDaux:= true;
   LEDactivity:= false;
+  status_timeout:= 0;
   SysTimerInit;
   // Initialize USART modules at 57600 bps
   Serial1_Init();   // FTDI-Kabel
   Serial2_Init();   // WIFI-Modul
   EnableInterrupts;  // bevor irgendetwas ausgegeben wird!
 
-  Serial1_sendstringCRLF('');
+  Serial1_CRLF;
   Serial1_DivLine;
-  Serial1_sendstringCRLF(s_prefix_str + s_SysExDeviceStr);
+  Serial1_sendCommentCRLF(s_SysExDeviceStr);
   Serial1_sendstring(dev_str);
   Serial1_sendIntVal(Clock_MHz());
-  Serial1_sendstringCRLF(mhz_str);
+  Serial1_sendstringCRLF(s_mhz);
   Serial1_DivLine;
 
   // Warte auf FPGA-Konfiguration
   SPI_InitFPGA(false);  // nur warten, kein F_PROG
-  eep_BoardInfo.FPGAloaded:= SPI_CheckFPGA(false); // sperrt ggf. FPGA wenn fail
+  eep_BoardInfo.FPGAloaded:= SPI_CheckFPGA(true); // sperrt ggf. FPGA wenn fail
 
   InitMsgEnable:= true;        // Ausgabe von Init-Meldungen beim Start
 
+  SPI_xc_flush_rxbuf();
   SPI_fpga_send_byte(246, 0); // Set DSP ROW01 bits = 0, DSP-Firmware
   TWI_Init;
   LCD_TWI_Init;
+  TFT_TWI_Init();
   SWI_Init;
+  if TFT_TWI_present then begin
+    // check for bootloader menu still active
+    tft_status:= TFT_TWI_GetStatus;
+    if (tft_status.menuidx >= TWI_BLMENU_STARTFDU) and (tft_status.menuidx <= TWI_BLMENU_EXIT) then begin
+      TFT_TWI_CmdToESP(TWI_ESPCMD_BLEXIT); // exit bootloader menu
+      mdelay(1000);
+      repeat
+        mdelay(100);
+        tft_status:= TFT_TWI_GetStatus;
+      until (tft_status.menuidx = TWI_BLMENU_NONE);
+    end;
+  end;
+
   ReloadRequest:= true;
   SWI_HandleSwJacks(true);
   SWI_HandleHalfmoonSw(true);
-  MainTasks;
-  // �nderungen ausf�hren
+  MainTasks; // apply changes
 end;
 
 // #############################################################################
@@ -377,32 +375,28 @@ begin
   FillBlock(@edit_array, 4096, 0);
   TaskScheduler:= 0;
   InitMain();
-  SPI_xc_setcmd(c_xcmd_ack_by_receiver);
-
+  SPI_xc_setcmd(c_xcmd_done);
   SendPromptRequest_1:= true; // Bereitschafts-Prompt
   SendPromptRequest_2:= true; // WIFI-Modul
 
   while true do begin
-{$IFDEF USE_EVETFT}
-    ProcessVTFTStack();
-{$ENDIF}
     PA_CheckSer;
     if BusAvailable then
       MIDI_Dispatch;            // MIDI-Input immer auswerten
 
-    new_status:= SPI_xc_getstatus();
-    if ((new_status and $C0) = $80)
-    and ((new_status and c_xsta_rxbuf_got_data_mask) <> 0) then
-      PA_handleXCcmds;
-    
+    PA_handleXCcmds;
+
     if IRQ_sema then begin
       if BusAvailable then
-        MainTasks;
-      // MenuPanelHandling;   // TEST statt MainTasks
+        MainTasks 
+      else if SendPromptRequest_1 then begin
+        Serial1_sendChar(#62);  // '>' Prompt nach jedem Befehl
+        SendPromptRequest_1:= false;
+      end;
 
       IRQ_sema:= false;
       inc(TaskScheduler);
-      if TaskScheduler >= c_TaskSchedulerSlots then // Zeitscheibe
+      if TaskScheduler >= c_TaskSchedulerSlots then  // Zeitscheibe
         TaskScheduler:= 0;
     end;
   end;

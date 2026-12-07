@@ -375,7 +375,7 @@ def_edit_defaults: Array[0..511] of byte = (
   0, // #1253 Save Event Upper
   0, // #1254 Save Event Lower
   0, // #1255 Save Event Pedal
-  0, // #1256
+  1, // #1256 Halfmoon Switch, 0=Slow, 1=Center, 2=Fast
   0, // #1257 (RFU)
   0, // #1258 (RFU)
   0, // #1259 (RFU)
@@ -527,7 +527,7 @@ def_edit_defaults: Array[0..511] of byte = (
   0, // #1405 (RFU)
   0, // #1406 (RFU)
   0, // #1407 (RFU)
-  0, // #1408 (RFU)
+  0, // #1408 (RFU) 1408..1415 may be used as dummy entry in MenuPanel
   0, // #1409 (RFU)
   0, // #1410 (RFU)
   0, // #1411 (RFU)
@@ -557,7 +557,7 @@ def_edit_defaults: Array[0..511] of byte = (
   0, // #1435 Mixt DB 12, Level from Busbar 12
   0, // #1436 Mixt DB 12, Level from Busbar 13
   127, // #1437 Mixt DB 12, Level from Busbar 14
-  0, // #1438 (RFU)
+  0, // #1438 (RFU) 1438..1447 may be used as dummy entry in MenuPanel
   0, // #1439 (RFU)
   0, // #1440 (RFU)
   0, // #1441 (RFU)

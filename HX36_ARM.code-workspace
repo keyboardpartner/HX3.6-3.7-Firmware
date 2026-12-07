@@ -25,8 +25,9 @@
 				"**/*.wch": true,
 				"**/*.txt": true,
 				"**/*.mpas.ini": true,
-    "files.associations": {
-        "*.mpas": "pascal"
-    }    },
+    },
+  "files.associations": {
+    "*.mpas": "pascal"
+  }
 	}
 }

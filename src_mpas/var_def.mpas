@@ -104,6 +104,8 @@ var
   MenuIndex_Requested: Word;
   MenuRefresh: Boolean;
 
+  TFTrefresh: Boolean;
+
   EditIdx2MenuInverseArray: array[0..511] of byte;
   PresetInvalids: Array[0..3] of Boolean;  // Reihenfolge wie edit_voices
   DigitalInputBytes: Array[0..15] of Byte; // Letzter Port-Zustand für Parser

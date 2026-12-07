@@ -22,7 +22,7 @@ unit apply_changes;
 
 uses edit_vals, var_def, twi_systimer, const_def, fpga_hilevel, spi_rw, nuts_bolts,
      avrco_compat, events, edit_defaults, edit_offsets, switch_if,
-     dataflash, menu_entries, switch_if, midi_com, osc_com,
+     dataflash, menu_entries, switch_if, midi_com, osc_com, lcd_twi,
      adc_handling, save_restore, serial1, serial2, ac_proc_idx, messages;
 
 
@@ -171,7 +171,7 @@ var
 // ###                         MESSAGE SENDER                                ###
 // #############################################################################
 
-procedure AC_sendmsg(edit_idx, event_source: Word);
+procedure AC_SendMsg(edit_idx, event_source: Word);
 // Event-Sender: Sorgt dafür, dass Änderungen nicht an den Absender zurückgehen
 // edit_idx muss zwischen 0 und 511 liegen!
 var new_val, param: Word;
@@ -182,20 +182,22 @@ begin
   new_val:= edit_array[edit_idx];
   param:= edit_idx + 1000;
   my_menu_requ:= EditIdx2MenuInverseArray[edit_idx];
-{$IFDEF USE_EVETFT}
-  if (event_source <> c_gui_event_source) then
-    EveUpdateGUIelement(edit_idx, new_val);
-{$ENDIF}
+  
+  if TFT_TWI_present and isSystimerzero(c_xc_inhibitTimer)
+  and (event_source <> c_gui_event_source) and (event_source <> c_preset_event_source) then
+    SPI_xc_send_binarycmd(param, new_val);
+
   case event_source of
   // c_to_fpga_event_source: nur ans FPGA, interne Änderung
   // c_midi_sysex_source: SysEx-Events kommen immer vom Editor
   c_editor_event_source: // Durch Editor oder TouchOSC verursachte Events
-  if ConnectMode = c_connect_osc_wifi then begin
-    NB_SendBinaryVal(param, new_val); // OSC braucht das Event zurück
-    mDelay(5);
-  end;
+    if ConnectMode = c_connect_osc_wifi then begin
+      NB_SendBinaryVal(param, new_val); // OSC braucht das Event zurück
+      mDelay(5);
+    end;
   c_board_event_source, c_preset_event_source, c_control_event_source,
   c_menu_event_source, c_gui_event_source: // Durch Bedienung verursachte Events
+    begin
       case ConnectMode of
       c_connect_midi, c_connect_editor_midi: // speziell für XB3-Einbau und Hammond-CC-Set
         begin
@@ -233,6 +235,7 @@ begin
           MIDI_SendIndexedController(edit_idx, new_val);
         end;
       end;
+    end;
   c_midi_event_source: //
     // über MIDI-CCs verursachte Events an Editor weitergeben
     case ConnectMode of
@@ -366,7 +369,7 @@ begin
     NB_SendEditArrayBlock(c_PedalDBs, 12)
   else
     for idx:= c_PedalDB_16 to c_PedalDB_mixt3 do
-      AC_sendmsg(idx, c_control_event_source);
+      AC_SendMsg(idx, c_control_event_source);
 end;
 
 // -----------------------------------------------------------------------------
@@ -419,6 +422,7 @@ procedure AC_SendRotarySpeed;
 begin
   EXT_LESL_FAST:= edit_LogicalTab_LeslieFast and edit_LogicalTab_LeslieRun;
   EXT_LESL_RUN:= edit_LogicalTab_LeslieRun and (not edit_LogicalTab_LeslieFast);
+  RotaryEventToHalfmoon;
   FH_SendAuxLEDs;
 {
   my_bool:= edit_LogicalTab_LeslieFast and edit_LogicalTab_LeslieRun;
@@ -474,14 +478,14 @@ end;
 
 procedure AC_SendGMvoiceUpper0;
 begin
-  AC_sendmsg(0224, c_control_event_source);
+  AC_SendMsg(0224, c_control_event_source);
   AC_SendGMprgRequestDisplay(0, edit_UpperGMprg_0);
 end;
 
 
 procedure AC_SendGMvoiceUpper1;
 begin
-  AC_sendmsg(0227, c_control_event_source);
+  AC_SendMsg(0227, c_control_event_source);
   AC_SendGMprgRequestDisplay(4, edit_UpperGMprg_1);
 end;
 
@@ -941,7 +945,7 @@ procedure AC_PresetChangeEvent(event_source: Word);
 const
   s_label_preset = '/label_preset="';
 begin
-  AC_sendmsg(c_CommonPreset, event_source);
+  AC_SendMsg(c_CommonPreset, event_source);
   MenuIndex_Splash:= c_MenuCommonPreset; // kurz neues Menü anfordern
   if (edit_CommonPreset = 0) then begin
     // Live-Einstellung. Vorherige Werte Laden
@@ -1045,7 +1049,7 @@ var was_live: Boolean; i: Word;
 begin
   // Voice Change Upper Manual
   SWI_SetIndicators(0, edit_UpperVoice);
-  AC_sendmsg(c_UpperVoice, event_source);
+  AC_SendMsg(c_UpperVoice, event_source);
   MenuIndex_Splash:= c_MenuCommonPreset + 1; // kurz neues Menü anfordern
   SWI_CancelActive_upr:= false; // kein Cancel mehr
   ac_CheckForLive;
@@ -1081,7 +1085,7 @@ begin
     MIDI_SendSysEx_ParamVals(1000, 12, false)
   else
     for i:= 0 to 11 do
-      AC_sendmsg(i, c_preset_event_source);
+      AC_SendMsg(i, c_preset_event_source);
   edit_UpperVoice_old:= edit_UpperVoice;
   PresetInvalids[1]:= false;  // Upper
   PresetInvalids[0]:= true;   // Common
@@ -1100,7 +1104,7 @@ var was_live: Boolean; i: Word;
 begin
   // Voice Change Lower Manual
   SWI_SetIndicators(1, edit_LowerVoice);
-  AC_sendmsg(c_LowerVoice, event_source);
+  AC_SendMsg(c_LowerVoice, event_source);
   MenuIndex_Splash:= c_MenuCommonPreset + 2; // kurz neues Menü anfordern
   SWI_CancelActive_Lwr:= false; // kein Cancel mehr
   ac_CheckForLive;
@@ -1136,7 +1140,7 @@ begin
     MIDI_SendSysEx_ParamVals(1016, 12, false)
   else
     for i:= 16 to 27 do
-      AC_sendmsg(i, c_preset_event_source);
+      AC_SendMsg(i, c_preset_event_source);
   edit_LowerVoice_old:= edit_LowerVoice;
   PresetInvalids[2]:= false;  // Lower
   FH_LowerDrawbarsToFPGA;
@@ -1151,7 +1155,7 @@ procedure AC_VoiceChangePedalEvent(event_source: Word);
 var was_live, is_live: Boolean; i: Word;
 begin
   // Voice Change Pedal
-  AC_sendmsg(c_PedalVoice, event_source);
+  AC_SendMsg(c_PedalVoice, event_source);
   MenuIndex_Splash:= c_MenuCommonPreset + 3; // neues Menü anfordern
   is_live:= (edit_PedalVoice = 0);
   if (edit_ADCconfig >= 2) then begin
@@ -1182,9 +1186,9 @@ begin
     MIDI_SendSysEx_ParamVals(1072, 4, false);
   end else begin
     for i:= 32 to 43 do
-      AC_sendmsg(i, c_preset_event_source);
+      AC_SendMsg(i, c_preset_event_source);
     for i:= 72 to 75 do
-      AC_sendmsg(i, c_preset_event_source);
+      AC_SendMsg(i, c_preset_event_source);
   end;
   edit_PedalVoice_old:= edit_PedalVoice;
   PresetInvalids[3]:= false;  // Pedal
@@ -1282,7 +1286,7 @@ end;
 function AC_PresetVoiceOrganChanged: Word;
 // Vor Abarbeitung des Event-Arrays zu erledigen:
 // Preset/Voices/OrganModel/BoardInits laden
-// Liefert TRUE, wenn ein Common Preset geladen wurde
+// Liefert 4, wenn ein Common Preset geladen wurde
 // Load-Funktionen müssen VOR Handling der Event-Tabelle ausgeführt werden:
 const
   s_label_organ = '/label_organ="';
@@ -1291,16 +1295,21 @@ begin
   result:= 0;
   if event_array[c_CommonPreset] >= c_editor_event_source then begin
     AC_PresetChangeEvent(event_array[c_CommonPreset]);
-    result:= 3;           // Änderungen senden
+    result:= 4;           // Änderungen senden
   end else begin
     // ansonsten ggf. Voices laden; löschen eigene VoiceChange-Events
-    if event_array[c_UpperVoice] >= c_editor_event_source then
+    if event_array[c_UpperVoice] >= c_editor_event_source then begin
       AC_VoiceChangeUpperEvent(event_array[c_UpperVoice]);   // Lädt ggf. Drawbar-Teil neu
-    if event_array[c_LowerVoice] >= c_editor_event_source then
+      result:= 1; // Messages bereits in AC_HandleVoiceChangeXXX behandelt
+    end;
+    if event_array[c_LowerVoice] >= c_editor_event_source then begin
       AC_VoiceChangeLowerEvent(event_array[c_LowerVoice]);   // Lädt ggf. Drawbar-Teil neu
-    if event_array[c_PedalVoice] >= c_editor_event_source then
+      result:= 1; // Messages bereits in AC_HandleVoiceChangeXXX behandelt
+    end;
+    if event_array[c_PedalVoice] >= c_editor_event_source then begin
       AC_VoiceChangePedalEvent(event_array[c_PedalVoice]);   // Lädt ggf. Drawbar-Teil neu
-    result:= 1; // Messages bereits in AC_HandleVoiceChangeXXX behandelt
+      result:= 1; // Messages bereits in AC_HandleVoiceChangeXXX behandelt
+    end;
   end;
 
   if event_array[c_OrganModel] >= c_preset_event_source then begin
@@ -1308,7 +1317,7 @@ begin
     if not eep_Boardinfo.LicenceExtValid then
       edit_OrganModel:= ValueTrimLimit(edit_OrganModel, 0, 3);
     SR_LoadOrganModel(edit_OrganModel);
-    AC_sendmsg(c_OrganModel, c_preset_event_source);
+    AC_SendMsg(c_OrganModel, c_preset_event_source);
     if ConnectMode = c_connect_osc_wifi then begin // OSC-String
       Serial2_CRLF;
       Serial2_sendstring(s_label_organ);
@@ -1327,7 +1336,7 @@ begin
       edit_RotaryModel:= ValueTrimLimit(edit_RotaryModel, 0, 5);
     FH_SendFIRToFPGA(edit_RotaryModel);
     SR_LoadRotaryModel(edit_RotaryModel);
-    AC_sendmsg(c_RotaryModel, c_preset_event_source);
+    AC_SendMsg(c_RotaryModel, c_preset_event_source);
     if ConnectMode = c_connect_osc_wifi then begin // OSC-String
       Serial2_CRLF;
       Serial2_sendstring(s_label_rotary);
@@ -1335,10 +1344,11 @@ begin
       Serial2_sendChar('"');
       Serial2_CRLF;
     end;
-    result:= 2;  // wie bei Preset, Neueinstellungen als Message senden
+    result:= 3;  // wie bei Preset, Neueinstellungen als Message senden
     event_array[c_RotaryModel]:= 0;
     MenuRefresh:= true;
   end;
+  
   FillEventSource(c_CommonPreset, 4, 0); // alle 4 nicht neu laden
 end;
 
@@ -1373,14 +1383,14 @@ begin
   edit_LogicalTab_Reverb1:= edit_ReverbKnob.B0 > 0;
   edit_LogicalTab_Reverb2:= edit_ReverbKnob.B1 > 0;
   for edit_idx:= c_LogicalTab_Reverb1 to c_LogicalTab_Reverb2 do
-    AC_sendmsg(edit_idx, c_control_event_source);     // zusätzlich senden
+    AC_SendMsg(edit_idx, c_control_event_source);     // zusätzlich senden
   FH_SendReverb(edit_ReverbKnob);
 end;
 
 procedure AC_HandleReverbButtons;
 begin
   NB_TabsToReverbKnob;
-  AC_sendmsg(c_ReverbKnob, c_control_event_source); // zusätzlich senden
+  AC_SendMsg(c_ReverbKnob, c_control_event_source); // zusätzlich senden
   FH_SendReverb(edit_ReverbKnob);
 end;
 
@@ -1392,7 +1402,7 @@ begin
   // angezeigten Percussion Mode zurückübersetzen
   NB_PercKnobToTabs;
   for edit_idx:= c_LogicalTab_PercOn to c_LogicalTab_Perc3rd do
-    AC_sendmsg(edit_idx, c_control_event_source);     // zusätzlich senden
+    AC_SendMsg(edit_idx, c_control_event_source);     // zusätzlich senden
   AC_SendPercValues;
 end;
 
@@ -1401,7 +1411,7 @@ var event_source: Word;
 begin
   // zurückübersetzen für Percussion-Menü
   NB_TabsToPercKnob;
-  AC_sendmsg(c_PercKnob, c_control_event_source);
+  AC_SendMsg(c_PercKnob, c_control_event_source);
   AC_SendPercValues;
 end;
 
@@ -1418,7 +1428,7 @@ var edit_idx: Word;
 begin
   NB_VibknobToVCbits;
   for edit_idx:= c_LogicalTab_4V1 to c_LogicalTab_6C3 do
-    AC_sendmsg(edit_idx, c_control_event_source);   // zusätzlich senden
+    AC_SendMsg(edit_idx, c_control_event_source);   // zusätzlich senden
   FH_VibratoToFPGA;
 end;
 
@@ -1429,9 +1439,9 @@ var edit_idx: Word;
 begin
   NB_VCbitsToVibknob;
   FH_VibratoToFPGA;
-  AC_sendmsg(c_VibKnob, event_source);
+  AC_SendMsg(c_VibKnob, event_source);
   for edit_idx:= c_LogicalTab_4V1 to c_LogicalTab_6C3 do
-    AC_sendmsg(edit_idx, c_control_event_source);   // zusätzlich senden
+    AC_SendMsg(edit_idx, c_control_event_source);   // zusätzlich senden
   event_array[c_VibKnob]:= 0;
   MenuRefresh:= true;
 end;
@@ -1667,7 +1677,7 @@ begin
   if edit_GatingKnob > 0 then
     edit_array[c_LogicalTab_H100_mode + edit_GatingKnob - 1]:= 255;
   for edit_idx:= c_LogicalTab_H100_Mode to c_LogicalTab_EG_TimeBendMode do
-    AC_sendmsg(edit_idx, c_control_event_source);     // zusätzlich senden
+    AC_SendMsg(edit_idx, c_control_event_source);     // zusätzlich senden
   AC_SendGating;
   MenuRefresh:= true;
 end;
@@ -1704,7 +1714,7 @@ begin
         end;
       FillEventSource(c_LogicalTab_H100_mode, 4, 0); // wurden behandelt
       AC_HandleGatingknob;
-      AC_sendmsg(c_GatingKnob, event_source);     // zusätzlich senden
+      AC_SendMsg(c_GatingKnob, event_source);     // zusätzlich senden
       MenuRefresh:= true;
     end;
   end;
@@ -1784,6 +1794,13 @@ begin
   
   // Vorab-Änderungen durch Presets/Voices/OrganModel/SpeakerModel
   preset_loaded:= AC_PresetVoiceOrganChanged;
+  if TFT_TWI_present and (preset_loaded > 0) then begin
+    // Preset-Inhalte werden als Block zum ESP gesendet, dann eine Weile nichts senden
+    SetSysTimer(c_xc_inhibitTimer, 250);
+    SPI_xc_sendEditArray();
+    if (preset_loaded >= 3) then
+      SPI_xc_sendExtendedArray();
+  end;
 
   // Liste zu aktualisierender Parameter-Werte zusammenstellen,
   // Spezial-Buttons müssen einzeln vorab ausgeführt werden
@@ -1802,8 +1819,6 @@ begin
     If ValueInRange(event_idx, c_OrganModel, c_PedalVoice) then
       continue;   // wurden ggf. durch Laden des Presets bereits behandelt
 
-
-
     // eigene Änderungen von Preset oder Bedienelement senden
     if (event_source > c_board_event_source) then begin
       temp_w:= c_SaveRestoreMasks[event_idx];
@@ -1819,7 +1834,7 @@ begin
           AC_HandleSaveEvents(event_idx, event_source);
       end;
       // Event aussenden an Manager oder OSC
-      AC_sendmsg(event_idx, event_source);
+      AC_SendMsg(event_idx, event_source);
     end;
 
     // Änderungen für FPGA und DSP
@@ -1838,7 +1853,7 @@ begin
       if run_proc <> nil then
         run_proc^;
     end;
-  if preset_loaded >= 3 then
+  if preset_loaded >= 4 then
     PresetInvalids[0]:= false;  // Common Preset wurde geladen, gültig
 
   if issystimerzero(c_MomentaryTimer) then
