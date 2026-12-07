@@ -10,7 +10,7 @@
 |=================|======================    |
 | Manager:        | **#7.23**                |
 | FPGA:           | **#24022026**            |
-| Firmware:       | **#7.064**               |
+| Firmware:       | **#7.066**               |
 | DSP:            | **#x1.26**    |
 | Defaults:       | -                        |
 | Presets:        | -                        |
@@ -20,10 +20,16 @@
 | Wavesets:       | -                        |
 | Organ Models:   | (organs.dat)       |
 | Speaker Models: | (speakers.dat)     |
-| Bootloader:     | (required: #1.05)      |
+| Bootloader:     | (required: #1.21)      |
+
+### **07.12.2026** Firmware #7.066, FPGA #021122026 BETA
+ * New Bootloader #1.21 with support for HX3 WiFi MenuPanel (to be installed by keyboardPartner!)
+ * Firmware: Support for HX3 WiFi MenuPanel
+ * FPGA: Added FIFO and control logic for ESP32 SPI connection
+
+ **Note:** If used, the future **HX3 WiFi MenuPanel** needs a new bootloader to use the file upload/update functions. See our [**HX3 WiFi MenuPanel** repository](https://github.com/keyboardpartner/HX3-WiFi-MenuPanel/tree/main) for details.
 
 ### **22.02.2026** Manager #7.23, Firmware #7.064, Scan Drivers #6x.52, FPGA #24022026 BETA (but likely final)
-
 * Scan Drivers: New types for Pulse 6105W and FatarScan1-61 (future products)
 * Scan Drivers (all Fatar, Pulse and XB2/XB5): Improved dynamic curves for key velocity using a pre-loaded velocity curve
 * FPGA: Added RAM for loadable velocity curves
